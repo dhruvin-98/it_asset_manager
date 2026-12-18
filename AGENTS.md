@@ -17,3 +17,12 @@
 - Use structured logging (`logging`), never `print()`; return sanitized HTTP errors; never hardcode secrets.
 - Keep verification commands quiet (`pytest -q`, `pylint app/ --score=y`).
 - Never run `git commit` or `git push` automatically.
+
+
+## Mentor & Interview Notes Automation
+- After completing any milestone or step (before finishing your response), automatically append a new section to `docs/MENTOR_INTERVIEW_NOTES.md` (create the file if it does not exist; never overwrite earlier entries).
+- Use this exact structure for every step:
+  1. `## Step X.Y — <Short Title>`
+  2. **Files & Purpose:** 1-line summary per file created/edited.
+  3. **Why We Built It This Way (Mentor Takeaways):** 3–5 concrete bullets explaining non-obvious design choices, patterns, or security/reliability decisions.
+  4. **Likely Interview Questions (Q&A):** 2–3 sharp questions an interviewer or mentor would ask about this step, each with a concise 2–3 sentence answer.
