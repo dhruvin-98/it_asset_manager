@@ -1,4 +1,4 @@
-﻿"""Define reusable application exceptions with safe public messages."""
+"""Define reusable application exceptions with safe public messages."""
 
 
 class AppBaseException(Exception):

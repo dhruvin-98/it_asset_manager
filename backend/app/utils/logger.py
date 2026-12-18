@@ -1,4 +1,4 @@
-﻿"""Configure the shared application logger."""
+"""Configure the shared application logger."""
 
 import logging
 import sys

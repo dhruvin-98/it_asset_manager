@@ -1,4 +1,4 @@
-﻿"""Load and validate application settings from the environment."""
+"""Load and validate application settings from the environment."""
 
 from functools import lru_cache
 from pathlib import Path

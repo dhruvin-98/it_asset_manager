@@ -13,7 +13,7 @@ from app.utils.exceptions import DatabaseUnavailableError
 from app.utils.logger import get_logger
 
 
-class Base(DeclarativeBase):
+class Base(DeclarativeBase):  # pylint: disable=too-few-public-methods
     """Shared declarative base for application ORM models."""
 
 
