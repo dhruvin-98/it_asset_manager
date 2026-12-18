@@ -1,0 +1,32 @@
+# Version control and editor files
+.git
+.github
+.vscode
+.idea
+**/.git
+**/.vscode
+**/.idea
+
+# Environment files
+.env*
+**/.env*
+
+# Python environments and caches
+**/.venv
+**/venv
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.coverage*
+**/htmlcov
+**/*.egg-info
+
+# Frontend and generated output
+**/node_modules
+**/dist
+**/build
+**/*.log
+**/.DS_Store
+**/Thumbs.db
