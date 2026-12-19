@@ -1,8 +1,7 @@
 """Create development starter accounts once per unique email."""
 
 from contextlib import contextmanager
-from hashlib import pbkdf2_hmac
-from secrets import token_bytes, token_urlsafe
+from secrets import token_urlsafe
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
@@ -14,6 +13,7 @@ from app.database.connection import get_db
 from app.models import User, UserRole
 from app.utils.exceptions import DatabaseUnavailableError, ForbiddenError
 from app.utils.logger import get_logger
+from app.utils.security import hash_password
 
 
 STARTER_ACCOUNTS = (
@@ -21,14 +21,6 @@ STARTER_ACCOUNTS = (
     ("Starter Support", "support@example.test", UserRole.SUPPORT),
     ("Starter Employee", "employee@example.test", UserRole.EMPLOYEE),
 )
-PBKDF2_ITERATIONS = 600_000
-
-
-def hash_password(password: str) -> str:
-    """Derive a salted PBKDF2-SHA256 hash with stored algorithm parameters."""
-    salt = token_bytes(16)
-    digest = pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
-    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
 
 
 def seed_users() -> None:
