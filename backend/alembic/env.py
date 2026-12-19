@@ -7,6 +7,7 @@ from sqlalchemy import create_engine, pool
 
 from app.config import get_settings
 from app.database.connection import Base
+from app.models import User  # pylint: disable=unused-import
 
 
 config = context.config
