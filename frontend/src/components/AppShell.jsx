@@ -2,16 +2,17 @@ import { useState } from 'react';
 import { useAuth } from '../context/AuthContext.jsx';
 import AssetsView from './AssetsView.jsx';
 import HolidaysView from './HolidaysView.jsx';
+import { clearSocketAuthNotice } from '../hooks/useTicketSocket.js';
 
 const connectionLabels = {
-  connected: 'Live updates',
-  connecting: 'Connecting',
-  reconnecting: 'Reconnecting',
+  connected: 'Live updates connected',
+  connecting: 'Connecting live updates…',
+  reconnecting: 'Reconnecting…',
   disconnected: 'Live updates offline',
-  'auth-required': 'Sign-in required',
+  auth_expired: 'Session expired · sign in again',
 };
 
-export default function AppShell({ connectionState, children }) {
+export default function AppShell({ connectionState, onReconnect, liveNotice, children }) {
   const { user, logout } = useAuth();
   const [section, setSection] = useState('Tickets');
   const [visited, setVisited] = useState([]);
@@ -33,12 +34,15 @@ export default function AppShell({ connectionState, children }) {
           <span>IT Asset &amp; Support</span>
         </div>
         <div className="account-controls">
-          <span role="status" className={`connection ${connectionState}`}><span className="status-dot" />{connectionLabels[connectionState] || 'Live updates offline'}</span>
+          <span role="status" className={`connection ${connectionState === 'auth_expired' ? 'auth-required' : connectionState}`}><span className="status-dot" />{connectionLabels[connectionState] || 'Live updates offline'}</span>
+          {connectionState === 'disconnected' && (
+            <button type="button" className="secondary header-logout" onClick={onReconnect}>Reconnect</button>
+          )}
           <div className="account-badge">
             <span className="avatar" aria-hidden="true">{initials}</span>
             <div><strong>{user.full_name}</strong><small>{user.role}</small></div>
           </div>
-          <button type="button" className="secondary header-logout" onClick={logout}>Sign out</button>
+          <button type="button" className="secondary header-logout" onClick={() => { clearSocketAuthNotice(); logout(); }}>Sign out</button>
         </div>
       </header>
       <nav className="workspace-nav" aria-label="Workspace navigation">
@@ -61,6 +65,10 @@ export default function AppShell({ connectionState, children }) {
           </section>
         )}
       </main>
+      <div role="status" aria-live="polite" aria-atomic="true"
+        style={{ position: 'fixed', bottom: 16, right: 16, maxWidth: 'min(360px, calc(100vw - 32px))', zIndex: 10, pointerEvents: 'none' }}>
+        {liveNotice && <p className="notice success" style={{ boxShadow: '0 4px 18px #17374722' }}>{liveNotice}</p>}
+      </div>
     </div>
   );
 }

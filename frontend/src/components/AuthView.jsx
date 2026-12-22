@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ApiError } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
+import { clearSocketAuthNotice, useSocketAuthNotice } from '../hooks/useTicketSocket.js';
 
 function authError(error) {
   if (error instanceof ApiError) {
@@ -13,6 +14,7 @@ function authError(error) {
 
 export default function AuthView() {
   const { login, register } = useAuth();
+  const socketAuthNotice = useSocketAuthNotice();
   const [registering, setRegistering] = useState(false);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -22,6 +24,7 @@ export default function AuthView() {
   const [notice, setNotice] = useState('');
 
   function changeMode() {
+    clearSocketAuthNotice();
     setRegistering((value) => !value);
     setPassword('');
     setError('');
@@ -31,6 +34,7 @@ export default function AuthView() {
   async function submit(event) {
     event.preventDefault();
     if (busy) return;
+    clearSocketAuthNotice();
     setBusy(true);
     setError('');
     setNotice('');
@@ -62,6 +66,7 @@ export default function AuthView() {
         <h2 id="auth-heading">{registering ? 'Create an account' : 'Welcome back'}</h2>
         <p className="muted">{registering ? 'Register as an employee to submit support requests.' : 'Sign in to access your support workspace.'}</p>
         <form className="form-stack" onSubmit={submit}>
+          {socketAuthNotice && <p className="notice warning" role="alert">{socketAuthNotice}</p>}
           {registering && (
             <label>Full name
               <input autoComplete="name" value={name} onChange={(event) => setName(event.target.value)} required />

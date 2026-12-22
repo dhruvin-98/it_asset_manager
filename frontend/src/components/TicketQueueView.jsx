@@ -1,25 +1,148 @@
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, ticketsApi } from '../api/client.js';
+import { ApiError, ticketsApi, usersApi } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useTicketSocket } from '../hooks/useTicketSocket.js';
 import AppShell from './AppShell.jsx';
+import SlaBadge from './SlaBadge.jsx';
 
 const STATUSES = ['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'];
 const PRIORITIES = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
 const CATEGORIES = ['HARDWARE', 'SOFTWARE', 'NETWORK', 'ACCESS', 'OTHER'];
 const PAGE_SIZE = 20;
 const EMPTY_FILTERS = { status: '', priority: '', category: '' };
+const STATUS_TRANSITIONS = {
+  OPEN: ['IN_PROGRESS', 'CLOSED'],
+  IN_PROGRESS: ['RESOLVED'],
+  RESOLVED: ['IN_PROGRESS', 'CLOSED'],
+  CLOSED: [],
+};
+const EVENT_LABELS = {
+  'ticket.created': 'New ticket created',
+  'ticket.status_changed': 'Status updated',
+  'ticket.assigned': 'Assignment updated',
+  'ticket.comment_added': 'New comment',
+};
 
 const labelFor = (value) => value ? value.replaceAll('_', ' ').toLowerCase().replace(/^./, (letter) => letter.toUpperCase()) : '—';
 const dateFor = (value) => value ? new Date(value).toLocaleString() : '—';
 
-function ticketError(error) {
+function ticketError(error, mutation = false) {
   if (error instanceof ApiError) {
-    if (error.status === 403) return 'You do not have access to this ticket.';
-    if (error.status === 404) return 'This ticket could not be found.';
+    if (error.status === 403) return mutation ? error.message : 'You do not have access to this ticket.';
+    if (error.status === 404) return mutation ? error.message : 'This ticket could not be found.';
+    if (mutation && [409, 422].includes(error.status)) return error.message;
     if (error.status === 422) return 'Check your ticket information and try again.';
   }
   return 'Unable to load or save ticket information. Please try again.';
+}
+
+function TicketActions({ ticket, role, onRefresh, unavailable }) {
+  const [status, setStatus] = useState('');
+  const [assignee, setAssignee] = useState('');
+  const [users, setUsers] = useState([]);
+  const [usersLoading, setUsersLoading] = useState(true);
+  const [usersError, setUsersError] = useState('');
+  const [usersRetry, setUsersRetry] = useState(0);
+  const [pending, setPending] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const transitions = STATUS_TRANSITIONS[ticket.status] || [];
+  const canClose = role === 'ADMIN';
+  const allowedStatuses = transitions.filter((option) => canClose || option !== 'CLOSED');
+  const availableAssignees = users.filter((user) => user.id !== ticket.assignee_id);
+  const selectedStatus = allowedStatuses.includes(status) ? status : '';
+  const selectedAssignee = availableAssignees.some((user) => String(user.id) === assignee) ? assignee : '';
+
+  useEffect(() => {
+    let active = true;
+    async function loadUsers() {
+      setUsersLoading(true);
+      setUsersError('');
+      try {
+        const eligible = [];
+        let offset = 0;
+        while (active) {
+          const page = await usersApi.list({ offset, limit: 100 });
+          if (!active) return;
+          eligible.push(...page.filter((user) => user.is_active && ['SUPPORT', 'ADMIN'].includes(user.role)));
+          if (page.length < 100) break;
+          offset += page.length;
+        }
+        if (active) setUsers(eligible);
+      } catch (failure) {
+        if (active) setUsersError(ticketError(failure, true));
+      } finally {
+        if (active) setUsersLoading(false);
+      }
+    }
+    loadUsers();
+    return () => { active = false; };
+  }, [usersRetry]);
+
+  async function save(action, value) {
+    if (pending || unavailable || !value) return;
+    setPending(action);
+    setError('');
+    setNotice('');
+    try {
+      if (action === 'status') {
+        await ticketsApi.updateStatus(ticket.id, value);
+        setStatus('');
+        setNotice('Ticket status updated.');
+      } else {
+        await ticketsApi.assign(ticket.id, Number(value));
+        setAssignee('');
+        setNotice('Ticket assignment updated.');
+      }
+      onRefresh();
+    } catch (failure) {
+      setError(ticketError(failure, true));
+      if (failure instanceof ApiError) {
+        if ([403, 404, 409, 422].includes(failure.status)) onRefresh();
+        if (action === 'assign' && [404, 422].includes(failure.status)) setUsersRetry((value) => value + 1);
+      }
+    } finally {
+      setPending('');
+    }
+  }
+
+  return (
+    <section aria-label="Ticket actions" style={{ borderBottom: '1px solid var(--line)', paddingBottom: 18, marginBottom: 16 }}>
+      <h3 className="form-section-title">Ticket actions</h3>
+      {transitions.length ? (
+        <form className="form-stack" style={{ marginTop: 12, gap: 10 }} onSubmit={(event) => { event.preventDefault(); save('status', selectedStatus); }}>
+          <label>Change status
+            <select value={selectedStatus} onChange={(event) => setStatus(event.target.value)} disabled={Boolean(pending)}>
+              <option value="">Select status</option>
+              {transitions.map((option) => (
+                <option key={option} value={option} disabled={option === 'CLOSED' && !canClose}>
+                  {labelFor(option)}{option === 'CLOSED' && !canClose ? ' (ADMIN only)' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          {!canClose && transitions.includes('CLOSED') && <small className="muted">Only administrators may close tickets.</small>}
+          <button type="submit" disabled={Boolean(pending) || unavailable || !selectedStatus}>{pending === 'status' ? 'Updating…' : 'Update status'}</button>
+        </form>
+      ) : <p className="muted">Closed tickets have no further status transitions.</p>}
+
+      <form className="form-stack" style={{ marginTop: 16, gap: 10 }} onSubmit={(event) => { event.preventDefault(); save('assign', selectedAssignee); }}>
+        <label>{ticket.assignee_id ? 'Reassign ticket' : 'Assign ticket'}
+          <select value={selectedAssignee} onChange={(event) => setAssignee(event.target.value)} disabled={Boolean(pending) || usersLoading || Boolean(usersError)}>
+            <option value="">{usersLoading ? 'Loading support staff…' : 'Select an assignee'}</option>
+            {availableAssignees.map((user) => <option key={user.id} value={user.id}>{user.full_name} · #{user.id} · {user.role}</option>)}
+          </select>
+        </label>
+        {usersError && <p className="notice error" role="alert">{usersError} <button type="button" className="text-button" onClick={() => setUsersRetry((value) => value + 1)}>Retry</button></p>}
+        {!usersLoading && !usersError && !availableAssignees.length && <small className="muted">No other active support or administrator accounts found.</small>}
+        <button type="submit" disabled={Boolean(pending) || unavailable || usersLoading || Boolean(usersError) || !selectedAssignee}>
+          {pending === 'assign' ? 'Saving…' : ticket.assignee_id ? 'Reassign ticket' : 'Assign ticket'}
+        </button>
+      </form>
+      {error && <p className="notice error" role="alert" style={{ marginTop: 12 }}>{error}</p>}
+      {notice && <p className="notice success" role="status" style={{ marginTop: 12 }}>{notice}</p>}
+    </section>
+  );
 }
 
 function SelectField({ label, value, options, placeholder, onChange }) {
@@ -85,10 +208,10 @@ function NewTicketForm({ onCreated, onCancel }) {
   );
 }
 
-function TicketDetail({ selectedId, detail, loading, error, onClose, onRefresh, isEmployee }) {
+function TicketDetail({ selectedId, detail, loading, error, onClose, onRefresh, role }) {
   const heading = useRef(null);
   const ticket = detail?.ticket?.id === selectedId ? detail.ticket : null;
-  const comments = ticket ? detail.comments.filter((comment) => !isEmployee || !comment.is_internal) : [];
+  const comments = ticket ? detail.comments.filter((comment) => role !== 'EMPLOYEE' || !comment.is_internal) : [];
 
   useEffect(() => { heading.current?.focus(); }, [selectedId]);
 
@@ -99,10 +222,11 @@ function TicketDetail({ selectedId, detail, loading, error, onClose, onRefresh, 
         <button className="secondary" type="button" onClick={onClose}>Close</button>
       </div>
       {loading && <p className="muted" role="status">Refreshing ticket…</p>}
-      {error && <div className="notice error" role="alert">{error} <button type="button" className="text-button" onClick={onRefresh}>Retry</button></div>}
-      {ticket && !error && <>
+      {error && <div className="notice error" role="alert">{error} {ticket && 'Showing the last loaded details.'} <button type="button" className="text-button" onClick={onRefresh}>Retry</button></div>}
+      {ticket && <>
         <h3 className="ticket-title">{ticket.title}</h3>
-        <div className="badge-row"><Badge value={ticket.status} /><Badge value={ticket.priority} /><Badge value={ticket.sla?.sla_status} /></div>
+        <div className="badge-row"><Badge value={ticket.status} /><Badge value={ticket.priority} /></div>
+        <div style={{ marginTop: 12 }}><SlaBadge sla={ticket.sla} /></div>
         <p className="ticket-description">{ticket.description}</p>
         <dl className="ticket-metadata">
           <div><dt>Category</dt><dd>{labelFor(ticket.category)}</dd></div>
@@ -110,8 +234,10 @@ function TicketDetail({ selectedId, detail, loading, error, onClose, onRefresh, 
           <div><dt>Assigned to</dt><dd>{ticket.assignee_id ? `#${ticket.assignee_id}` : 'Unassigned'}</dd></div>
           <div><dt>Asset</dt><dd>{ticket.asset_id ? `#${ticket.asset_id}` : 'None'}</dd></div>
           <div><dt>Created</dt><dd>{dateFor(ticket.created_at)}</dd></div>
-          <div><dt>SLA deadline</dt><dd>{dateFor(ticket.sla?.due_at)}</dd></div>
         </dl>
+        {['SUPPORT', 'ADMIN'].includes(role) && (
+          <TicketActions key={ticket.id} ticket={ticket} role={role} onRefresh={onRefresh} unavailable={Boolean(error)} />
+        )}
         <div className="comments-heading"><h3>Comments</h3><span className="muted">{comments.length}</span></div>
         {comments.length === 0 ? <p className="muted">No comments yet.</p> : (
           <ul className="comment-list">
@@ -132,7 +258,7 @@ function TicketDetail({ selectedId, detail, loading, error, onClose, onRefresh, 
 export default function TicketQueueView() {
   const { user } = useAuth();
   // Subscribe to every authorized ticket, including new tickets that may enter a filter.
-  const { connectionState, latestEvent } = useTicketSocket();
+  const { connectionState, latestEvent, reconnect } = useTicketSocket();
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [offset, setOffset] = useState(0);
   const [refresh, setRefresh] = useState(0);
@@ -144,6 +270,24 @@ export default function TicketQueueView() {
   const [detail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState('');
+  const [liveNotice, setLiveNotice] = useState('');
+
+  useEffect(() => {
+    const action = EVENT_LABELS[latestEvent?.type];
+    if (!action || !Number.isInteger(latestEvent.ticket_id) || (user.role === 'EMPLOYEE' && latestEvent.is_internal)) {
+      setLiveNotice('');
+      return;
+    }
+    setLiveNotice(`${action} · Ticket #${latestEvent.ticket_id}`);
+    const timer = setTimeout(() => setLiveNotice(''), 5000);
+    return () => clearTimeout(timer);
+  }, [latestEvent, user.role]);
+
+  useEffect(() => {
+    // SLA labels are calculated by the server, even when no ticket event occurs.
+    const timer = setInterval(() => setRefresh((value) => value + 1), 60000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -163,7 +307,12 @@ export default function TicketQueueView() {
   }, [filters, offset, refresh, latestEvent, connectionState]);
 
   useEffect(() => {
-    if (selectedId === null) return;
+    if (selectedId === null) {
+      setDetail(null);
+      setDetailLoading(false);
+      setDetailError('');
+      return;
+    }
     let active = true;
     setDetailLoading(true);
     setDetailError('');
@@ -171,7 +320,10 @@ export default function TicketQueueView() {
       .then(([ticket, comments]) => {
         if (active) setDetail({ ticket, comments });
       }).catch((failure) => {
-        if (active) { setDetailError(ticketError(failure)); setDetail(null); }
+        if (active) {
+          setDetailError(ticketError(failure));
+          if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) setDetail(null);
+        }
       }).finally(() => {
         if (active) setDetailLoading(false);
       });
@@ -187,6 +339,7 @@ export default function TicketQueueView() {
     setCreating(false);
     setSelectedId(id);
     setDetailError('');
+    if (id === selectedId) reload();
   }
 
   function reload() {
@@ -194,7 +347,7 @@ export default function TicketQueueView() {
   }
 
   return (
-    <AppShell connectionState={connectionState}>
+    <AppShell connectionState={connectionState} onReconnect={reconnect} liveNotice={liveNotice}>
       <div className="queue-heading">
         <div>
           <h1>{user.role === 'EMPLOYEE' ? 'My tickets' : 'Ticket queue'}</h1>
@@ -226,7 +379,7 @@ export default function TicketQueueView() {
                         <td><Badge value={ticket.status} /></td>
                         <td><Badge value={ticket.priority} /></td>
                         <td>{ticket.assignee_id ? `#${ticket.assignee_id}` : 'Unassigned'}</td>
-                        <td><Badge value={ticket.sla?.sla_status} /></td>
+                        <td><SlaBadge sla={ticket.sla} /></td>
                       </tr>
                     ))}
                   </tbody>
@@ -242,7 +395,7 @@ export default function TicketQueueView() {
         </section>
         {creating && <NewTicketForm onCancel={() => setCreating(false)} onCreated={(id) => { openTicket(id); reload(); }} />}
         {selectedId !== null && <TicketDetail selectedId={selectedId} detail={detail} loading={detailLoading} error={detailError}
-          isEmployee={user.role === 'EMPLOYEE'} onClose={() => setSelectedId(null)} onRefresh={reload} />}
+          role={user.role} onClose={() => setSelectedId(null)} onRefresh={reload} />}
       </div>
     </AppShell>
   );
