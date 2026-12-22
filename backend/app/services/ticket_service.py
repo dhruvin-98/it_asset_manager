@@ -16,6 +16,7 @@ from app.models import (
 from app.repositories import asset_repo, ticket_repo
 from app.services.sla_engine import SLAResult, calculate_sla as compute_sla_summary
 from app.services.ticket_classifier import classify_ticket
+from app.services.ws_manager import OperationalEvent, emit_after_commit
 from app.utils.exceptions import (
     DatabaseUnavailableError, ForbiddenError, NotFoundError, ValidationError,
 )
@@ -185,6 +186,11 @@ def create_ticket(  # pylint: disable=too-many-arguments
         )
         db.add(ticket)
         db.flush()
+        event = OperationalEvent(
+            "ticket.created", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
+            data={"status": ticket.status.value},
+        )
+    emit_after_commit(event)
     return ticket
 
 
@@ -211,6 +217,11 @@ def transition_status(db: Session, ticket_id: int, new_status: TicketStatus, act
         ticket.status = new_status
         ticket.updated_at = now
         db.flush()
+        event = OperationalEvent(
+            "ticket.status_changed", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
+            data={"status": ticket.status.value},
+        )
+    emit_after_commit(event)
     return ticket
 
 
@@ -223,6 +234,11 @@ def assign_ticket(db: Session, ticket_id: int, assignee_id: int, actor: User) ->
         ticket.assignee_id = assignee_id
         ticket.updated_at = datetime.now(UTC)
         db.flush()
+        event = OperationalEvent(
+            "ticket.assigned", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
+            data={"assignee_id": ticket.assignee_id},
+        )
+    emit_after_commit(event)
     return ticket
 
 
@@ -238,4 +254,9 @@ def add_ticket_comment(
         if not body.strip():
             raise ValidationError("Ticket comment body must not be blank.")
         comment = ticket_repo.add_comment(db, ticket_id, actor.id, body, is_internal)
+        event = OperationalEvent(
+            "ticket.comment_added", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
+            is_internal=comment.is_internal, data={"comment_id": comment.id},
+        )
+    emit_after_commit(event)
     return comment

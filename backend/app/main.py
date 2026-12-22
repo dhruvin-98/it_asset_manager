@@ -14,6 +14,7 @@ from app.api.health import router as health_router
 from app.api.holidays import router as holidays_router
 from app.api.tickets import router as tickets_router
 from app.api.users import router as users_router
+from app.api.ws import router as ws_router
 from app.utils.exceptions import AppBaseException
 from app.utils.logger import get_logger
 
@@ -79,3 +80,4 @@ app.include_router(users_router)
 app.include_router(assets_router)
 app.include_router(tickets_router)
 app.include_router(holidays_router)
+app.include_router(ws_router)
