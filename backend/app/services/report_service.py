@@ -1,0 +1,124 @@
+"""Build inventory and ticket analytics and spreadsheet-safe CSV exports."""
+
+import csv
+import json
+from datetime import UTC, datetime
+from enum import Enum
+from io import StringIO
+from typing import get_args
+
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.models import (
+    AssetCategory, AssetModel, AssetStatus, Ticket, TicketCategory, TicketPriority, TicketStatus,
+)
+from app.services.sla_engine import SLAStatus, calculate_sla as compute_sla_summary
+from app.utils.exceptions import DatabaseUnavailableError
+from app.utils.logger import get_logger
+
+
+def _tickets(db: Session) -> list[Ticket]:
+    """Read tickets in stable export order."""
+    try:
+        return list(db.scalars(select(Ticket).order_by(Ticket.id)))
+    except SQLAlchemyError as exc:
+        get_logger().error("Ticket report lookup failed.")
+        raise DatabaseUnavailableError() from exc
+
+
+def _assets(db: Session) -> list[AssetModel]:
+    """Read assets in stable export order."""
+    try:
+        return list(db.scalars(select(AssetModel).order_by(AssetModel.id)))
+    except SQLAlchemyError as exc:
+        get_logger().error("Asset report lookup failed.")
+        raise DatabaseUnavailableError() from exc
+
+
+def _sla_status(ticket: Ticket, now: datetime) -> SLAStatus:
+    """Calculate the SLA outcome using the shared engine and report timestamp."""
+    return compute_sla_summary(
+        ticket.priority, ticket.created_at, ticket.status, ticket.resolved_at, now=now,
+    ).sla_status
+
+
+def get_summary(db: Session) -> dict:
+    """Return totals and counts for every supported ticket and asset classification."""
+    tickets = _tickets(db)
+    assets = _assets(db)
+    now = datetime.now(UTC)
+    ticket_counts = {
+        "by_status": dict.fromkeys((item.value for item in TicketStatus), 0),
+        "by_priority": dict.fromkeys((item.value for item in TicketPriority), 0),
+        "by_category": dict.fromkeys((item.value for item in TicketCategory), 0),
+        "by_sla_status": dict.fromkeys(get_args(SLAStatus), 0),
+    }
+    asset_counts = {
+        "by_category": dict.fromkeys((item.value for item in AssetCategory), 0),
+        "by_status": dict.fromkeys((item.value for item in AssetStatus), 0),
+    }
+    for ticket in tickets:
+        ticket_counts["by_status"][ticket.status.value] += 1
+        ticket_counts["by_priority"][ticket.priority.value] += 1
+        ticket_counts["by_category"][ticket.category.value] += 1
+        ticket_counts["by_sla_status"][_sla_status(ticket, now)] += 1
+    for asset in assets:
+        asset_counts["by_category"][asset.category.value] += 1
+        asset_counts["by_status"][asset.status.value] += 1
+    return {
+        "tickets": {"total": len(tickets), **ticket_counts},
+        "assets": {"total": len(assets), **asset_counts},
+    }
+
+
+def _safe_cell(value: object) -> str:
+    """Format a CSV cell and neutralize spreadsheet formula prefixes."""
+    if value is None:
+        return ""
+    if isinstance(value, Enum):
+        value = value.value
+    if isinstance(value, datetime):
+        value = value.isoformat()
+    cell = str(value)
+    if cell.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + cell
+    return cell
+
+
+def export_tickets_csv(db: Session) -> str:
+    """Serialize ticket records with their current SLA outcomes."""
+    tickets = _tickets(db)
+    now = datetime.now(UTC)
+    output = StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow((
+        "id", "title", "description", "category", "priority", "status", "requester_id",
+        "assignee_id", "asset_id", "created_at", "updated_at", "resolved_at", "closed_at",
+        "sla_status",
+    ))
+    for ticket in tickets:
+        writer.writerow(map(_safe_cell, (
+            ticket.id, ticket.title, ticket.description, ticket.category, ticket.priority,
+            ticket.status, ticket.requester_id, ticket.assignee_id, ticket.asset_id,
+            ticket.created_at, ticket.updated_at, ticket.resolved_at, ticket.closed_at,
+            _sla_status(ticket, now),
+        )))
+    return output.getvalue()
+
+
+def export_assets_csv(db: Session) -> str:
+    """Serialize inventory records and their JSON specifications."""
+    output = StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow((
+        "id", "asset_tag", "serial_number", "name", "category", "status", "specs_json",
+        "created_at", "updated_at",
+    ))
+    for asset in _assets(db):
+        writer.writerow(map(_safe_cell, (
+            asset.id, asset.asset_tag, asset.serial_number, asset.name, asset.category,
+            asset.status, json.dumps(asset.specs_json), asset.created_at, asset.updated_at,
+        )))
+    return output.getvalue()
