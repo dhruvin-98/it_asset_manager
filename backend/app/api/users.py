@@ -7,19 +7,24 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.functions import count
 
 from app.database.connection import get_db
 from app.models import User, UserRole
-from app.schemas.user import UserCreateRequest, UserResponse, UserUpdateRequest
+from app.schemas.user import (
+    UserCreateRequest, UserListQuery, UserPage, UserResponse, UserRoleUpdateRequest,
+    UserStatusUpdateRequest, UserUpdateRequest,
+)
 from app.utils.auth_deps import get_current_user, log_activity, require_roles
 from app.utils.exceptions import (
-    ConflictError, DatabaseUnavailableError, ForbiddenError, NotFoundError,
+    AppBaseException, ConflictError, DatabaseUnavailableError, ForbiddenError, NotFoundError,
 )
 from app.utils.logger import get_logger
 from app.utils.security import hash_password
 
 
 router = APIRouter(prefix="/users", tags=["Users"])
+admin_router = APIRouter(prefix="/admin/users", tags=["Admin Users"])
 
 AdminUser = Annotated[User, Depends(require_roles(UserRole.ADMIN))]
 StaffUser = Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.SUPPORT))]
@@ -50,6 +55,42 @@ def _save_user(db: Session, user: User) -> UserResponse:
     return UserResponse.model_validate(user)
 
 
+def _change_user(
+    db: Session, user_id: int, actor_id: int, changes: dict, *, require_active: bool = False,
+) -> UserResponse:
+    """Serialize administrator changes and prevent removal of the last active admin."""
+    try:
+        # Lock active administrators in a consistent order before checking the invariant.
+        admin_ids = set(db.scalars(
+            select(User.id).where(User.role == UserRole.ADMIN, User.is_active.is_(True))
+            .order_by(User.id).with_for_update()
+        ))
+        if actor_id not in admin_ids:
+            raise ForbiddenError()
+        user = db.get(User, user_id, with_for_update=True, populate_existing=True)
+        if user is None:
+            raise NotFoundError("User not found.")
+        if require_active and not user.is_active:
+            raise ConflictError("User is inactive.")
+        if user_id == actor_id and changes.get("is_active") is False:
+            raise ConflictError("Administrators cannot deactivate their own accounts.")
+        if admin_ids == {user_id} and (
+            changes.get("role", user.role) != UserRole.ADMIN
+            or changes.get("is_active") is False
+        ):
+            raise ConflictError("At least one active administrator must remain.")
+        for field, value in changes.items():
+            setattr(user, field, value)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        get_logger().error("User update lookup failed.")
+        raise DatabaseUnavailableError() from exc
+    except AppBaseException:
+        db.rollback()
+        raise
+    return _save_user(db, user)
+
+
 @router.get("")
 def list_users(
     _current_user: StaffUser,
@@ -64,6 +105,50 @@ def list_users(
         get_logger().error("User list lookup failed.")
         raise DatabaseUnavailableError() from exc
     return [UserResponse.model_validate(user) for user in users]
+
+
+@admin_router.get("")
+def list_admin_users(
+    _current_user: AdminUser,
+    db: DbSession,
+    query: Annotated[UserListQuery, Query()],
+) -> UserPage:
+    """Return a filtered, paginated list of accounts to administrators."""
+    statement = select(User)
+    if query.role is not None:
+        statement = statement.where(User.role == query.role)
+    if query.is_active is not None:
+        statement = statement.where(User.is_active.is_(query.is_active))
+    try:
+        total = db.scalar(select(count()).select_from(statement.subquery()))
+        users = db.scalars(
+            statement.order_by(User.id).offset(query.offset).limit(query.limit)
+        ).all()
+    except SQLAlchemyError as exc:
+        get_logger().error("Admin user list lookup failed.")
+        raise DatabaseUnavailableError() from exc
+    return UserPage(
+        items=[UserResponse.model_validate(user) for user in users],
+        total=total, offset=query.offset, limit=query.limit,
+    )
+
+
+@admin_router.patch("/{user_id}/role")
+@log_activity
+def update_user_role(
+    user_id: UserId, request: UserRoleUpdateRequest, current_user: AdminUser, db: DbSession,
+) -> UserResponse:
+    """Update the role of an active account."""
+    return _change_user(db, user_id, current_user.id, {"role": request.role}, require_active=True)
+
+
+@admin_router.patch("/{user_id}/status")
+@log_activity
+def update_user_status(
+    user_id: UserId, request: UserStatusUpdateRequest, current_user: AdminUser, db: DbSession,
+) -> UserResponse:
+    """Activate or deactivate another account subject to administrator safeguards."""
+    return _change_user(db, user_id, current_user.id, {"is_active": request.is_active})
 
 
 @router.get("/{user_id}")
@@ -108,21 +193,11 @@ def update_user(
     user_id: UserId, request: UserUpdateRequest, current_user: AdminUser, db: DbSession
 ) -> UserResponse:
     """Update only the supplied account fields."""
-    changes = request.model_dump(exclude_unset=True)
-    if user_id == current_user.id and changes.get("is_active") is False:
-        raise ConflictError("Administrators cannot deactivate their own accounts.")
-    user = _get_user(db, user_id)
-    for field, value in changes.items():
-        setattr(user, field, value)
-    return _save_user(db, user)
+    return _change_user(db, user_id, current_user.id, request.model_dump(exclude_unset=True))
 
 
 @router.delete("/{user_id}")
 @log_activity
 def delete_user(user_id: UserId, current_user: AdminUser, db: DbSession) -> UserResponse:
     """Deactivate an account while retaining its database record."""
-    if user_id == current_user.id:
-        raise ConflictError("Administrators cannot deactivate their own accounts.")
-    user = _get_user(db, user_id)
-    user.is_active = False
-    return _save_user(db, user)
+    return _change_user(db, user_id, current_user.id, {"is_active": False})

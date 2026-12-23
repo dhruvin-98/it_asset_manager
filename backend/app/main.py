@@ -14,6 +14,7 @@ from app.api.health import router as health_router
 from app.api.holidays import router as holidays_router
 from app.api.reports import router as reports_router
 from app.api.tickets import router as tickets_router
+from app.api.users import admin_router as admin_users_router
 from app.api.users import router as users_router
 from app.api.ws import router as ws_router
 from app.utils.exceptions import AppBaseException
@@ -78,6 +79,7 @@ async def unexpected_exception_handler(_request: Request, exc: Exception) -> JSO
 app.include_router(health_router)
 app.include_router(auth_router)
 app.include_router(users_router)
+app.include_router(admin_users_router)
 app.include_router(assets_router)
 app.include_router(tickets_router)
 app.include_router(holidays_router)
