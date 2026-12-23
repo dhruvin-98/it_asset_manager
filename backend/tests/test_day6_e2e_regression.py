@@ -1,0 +1,371 @@
+"""Exercise Day 6 HTTP and WebSocket contracts against migrated PostgreSQL."""
+
+import csv
+from datetime import UTC, datetime, timedelta
+from io import StringIO
+from secrets import token_urlsafe
+from unittest.mock import patch
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+from starlette.websockets import WebSocketDisconnect
+
+from app.api import ws
+from app.database.connection import SessionLocal, get_db, get_engine
+from app.database.seed import STARTER_ACCOUNTS
+from app.main import app
+from app.models import AssetAssignment, AssetModel, Ticket, TicketComment, User, UserRole
+from app.services import holiday_client
+from app.services.ws_manager import manager
+from app.utils.security import hash_password
+
+
+def baseline(connection):
+    """Record seeded identities and row counts without reading credentials."""
+    users = connection.execute(select(User.id, User.email, User.role, User.is_active)
+                               .order_by(User.id)).all()
+    counts = tuple(connection.scalar(select(func.count()).select_from(model))
+                   for model in (AssetModel, AssetAssignment, Ticket, TicketComment))
+    return users, counts
+
+
+@pytest.fixture
+def api():
+    """Allow genuine service commits into savepoints, then roll back all test data."""
+    with get_engine().connect() as connection:
+        outer = connection.begin()
+        before = baseline(connection)
+        users, _ = before
+        try:
+
+            seed_emails = {email for _, email, _ in STARTER_ACCOUNTS}
+            users = [row for row in users if row.email in seed_emails]
+            assert len(users) == 3
+            assert {role for _, _, role, active in users if active} == set(UserRole)
+            ids = {role.value: user_id for user_id, _, role, _ in users}
+            password = token_urlsafe(24)
+            # Seed passwords are random and unavailable; temporarily replace their hashes.
+            connection.execute(update(User).where(User.email.in_(seed_emails)).values(
+                password_hash=hash_password(password),
+            ))
+
+            def isolated_db():
+                with SessionLocal(bind=connection, join_transaction_mode="create_savepoint") as db:
+                    yield db
+
+            with patch.dict(app.dependency_overrides, {get_db: isolated_db}), \
+                    patch.object(ws, "get_db", isolated_db), TestClient(app) as client:
+                tokens = {}
+                for user_id, email, role, _ in users:
+                    response = client.post("/auth/login", json={"email": email, "password": password})
+                    assert response.status_code == 200
+                    data = response.json()
+                    assert data["user"]["id"] == user_id
+                    assert data["user"]["role"] == role.value
+                    tokens[role.value] = {"Authorization": "Bearer " + data["access_token"]}
+
+                def request(role, method, path, expected=200, **kwargs):
+                    response = client.request(method, path, headers=tokens.get(role, {}), **kwargs)
+                    assert response.status_code == expected, (method, path, response.status_code)
+                    if expected >= 400:
+                        assert set(response.json()) == {"error_code", "message"}
+                    return response if response.headers.get("content-type", "").startswith(
+                        "text/csv") else response.json()
+
+                yield request, ids, client, tokens, connection
+        finally:
+            outer.rollback()
+            assert baseline(connection) == before
+
+
+def make_ticket(request, role="EMPLOYEE", **fields):
+    return request(role, "POST", "/tickets", 201, json={
+        "title": "VPN outage", "description": "Network down", **fields,
+    })
+
+
+def asset_payload(index="lifecycle", **fields):
+    return {
+        "asset_tag": f"E2E-{index}", "serial_number": f"SER-{index}",
+        "name": "Regression laptop", "category": "LAPTOP",
+        "specs": {"cpu": "i5", "ram_gb": 16, "storage_gb": 512}, **fields,
+    }
+
+
+def test_auth_and_ticket_privacy(api):
+    request, ids, client, _, _ = api
+    request(None, "GET", "/auth/me", 401)
+    for role, user_id in ids.items():
+        assert request(role, "GET", "/auth/me")["id"] == user_id
+    credentials = {"email": "day6@example.test", "password": token_urlsafe(24)}
+    registered = request(None, "POST", "/auth/register", 201, json={
+        **credentials, "full_name": "Regression employee", "role": "ADMIN",
+    })
+    assert registered["role"] == "EMPLOYEE"
+    request(None, "POST", "/auth/login", 401, json={**credentials, "password": token_urlsafe(24)})
+    assert client.get("/auth/me", headers={"Authorization": "Bearer invalid"}).status_code == 401
+
+    own = make_ticket(request)
+    other = make_ticket(request, "SUPPORT")
+    path = f"/tickets/{own['id']}"
+    visible = request("EMPLOYEE", "GET", "/tickets")
+    assert own["id"] in {ticket["id"] for ticket in visible}
+    assert all(ticket["requester_id"] == ids["EMPLOYEE"] for ticket in visible)
+    for role in ("SUPPORT", "ADMIN"):
+        assert {ticket["id"] for ticket in request(role, "GET", "/tickets")} >= {
+            own["id"], other["id"],
+        }
+    request("EMPLOYEE", "GET", f"/tickets/{other['id']}", 403)
+    request("EMPLOYEE", "PATCH", path + "/assign", 403, json={"assignee_id": ids["SUPPORT"]})
+    request("EMPLOYEE", "PATCH", path + "/status", 403, json={"status": "IN_PROGRESS"})
+    public = request("EMPLOYEE", "POST", path + "/comments", 201, json={"body": "Public"})
+    internal = {"body": "Private diagnostic", "is_internal": True}
+    request("EMPLOYEE", "POST", path + "/comments", 403, json=internal)
+    private = request("SUPPORT", "POST", path + "/comments", 201, json=internal)
+    assert request("EMPLOYEE", "GET", path + "/comments") == [public]
+    for role in ("ADMIN", "SUPPORT"):
+        assert request(role, "GET", path + "/comments") == [public, private]
+    request("SUPPORT", "PATCH", path + "/status", json={"status": "IN_PROGRESS"})
+    resolved = request("SUPPORT", "PATCH", path + "/status", json={"status": "RESOLVED"})
+    request("SUPPORT", "PATCH", path + "/status", 403, json={"status": "CLOSED"})
+    closed = request("ADMIN", "PATCH", path + "/status", json={"status": "CLOSED"})
+    assert closed["status"] == "CLOSED" and closed["closed_at"]
+    assert closed["resolved_at"] == resolved["resolved_at"]
+    assert closed["sla"] == resolved["sla"]
+
+
+def test_asset_lifecycle_and_rollback(api):
+    request, ids, *_ = api
+    payload = asset_payload()
+    for role in ("EMPLOYEE", "SUPPORT"):
+        request(role, "POST", "/assets", 403, json=payload)
+    asset = request("ADMIN", "POST", "/assets", 201, json=payload)
+    assert asset["status"] == "AVAILABLE"
+    request("ADMIN", "POST", "/assets", 409, json=payload)
+    path = f"/assets/{asset['id']}"
+    employee = {"user_id": ids["EMPLOYEE"]}
+    support = {"user_id": ids["SUPPORT"]}
+    request("EMPLOYEE", "POST", path + "/assign", 403, json=employee)
+    first = request("SUPPORT", "POST", path + "/assign", json=employee)
+    assert first["assigned_by_id"] == ids["SUPPORT"]
+    assert first["user_id"] == ids["EMPLOYEE"]
+    request("ADMIN", "POST", path + "/assign", 409, json=support)
+    request("ADMIN", "POST", path + "/reassign", 409, json=employee)
+    before = request("ADMIN", "GET", path)
+    assert before["status"] == "ASSIGNED" and before["active_assignment"] == first
+    assert before["history_count"] == 1
+    with patch.object(Session, "commit", side_effect=SQLAlchemyError("Injected failure")) as commit:
+        request("ADMIN", "POST", path + "/reassign", 503, json=support)
+        commit.assert_called_once()
+    assert request("ADMIN", "GET", path) == before
+    assert request("ADMIN", "GET", path + "/history") == [first]
+    second = request("ADMIN", "POST", path + "/reassign", json=support)
+    assert second["user_id"] == ids["SUPPORT"] and second["id"] != first["id"]
+    history = request("SUPPORT", "GET", path + "/history")
+    assert [row["id"] for row in history] == [first["id"], second["id"]]
+    assert history[0]["returned_at"] and history[1]["returned_at"] is None
+    with patch.object(Session, "commit", side_effect=SQLAlchemyError("Injected failure")):
+        request("SUPPORT", "POST", path + "/return", 503)
+    assert request("SUPPORT", "GET", path + "/history") == history
+    returned = request("SUPPORT", "POST", path + "/return", json={"notes": "Checked"})
+    assert returned["id"] == second["id"] and returned["returned_at"]
+    assert "Checked" in returned["notes"]
+    detail = request("ADMIN", "GET", path)
+    assert detail["status"] == "AVAILABLE" and detail["active_assignment"] is None
+    assert detail["history_count"] == 2
+    request("SUPPORT", "POST", path + "/return", 409)
+
+
+def test_classification_and_sla(api):
+    request, _, _, _, connection = api
+    first = make_ticket(request)
+    second = make_ticket(request)
+    for ticket in (first, second):
+        assert (ticket["category"], ticket["priority"], ticket["status"]) == (
+            "NETWORK", "CRITICAL", "OPEN",
+        )
+        created = datetime.fromisoformat(ticket["created_at"])
+        assert datetime.fromisoformat(ticket["sla"]["due_at"]) == created + timedelta(hours=2)
+        assert created.utcoffset() == timedelta(0)
+        assert ticket["sla"]["sla_status"] == "ON_TRACK"
+    path = f"/tickets/{first['id']}"
+    for age, expected in ((105, "AT_RISK"), (125, "BREACHED")):
+        connection.execute(update(Ticket).where(Ticket.id == first["id"]).values(
+            created_at=datetime.now(UTC) - timedelta(minutes=age),
+        ))
+        sla = request("EMPLOYEE", "GET", path)["sla"]
+        assert sla["sla_status"] == expected
+        assert sla["is_breached"] == (expected == "BREACHED")
+    request("SUPPORT", "PATCH", path + "/status", json={"status": "IN_PROGRESS"})
+    resolved = request("SUPPORT", "PATCH", path + "/status", json={"status": "RESOLVED"})
+    assert resolved["sla"]["sla_status"] == "MET_LATE"
+    assert request("EMPLOYEE", "GET", path)["sla"] == resolved["sla"]
+
+
+def test_websocket_commit_order_and_rollback(api):
+    request, ids, client, tokens, connection = api
+    with pytest.raises(WebSocketDisconnect) as denied:
+        with client.websocket_connect("/ws/tickets"):
+            pytest.fail("Unauthenticated socket accepted")
+    assert denied.value.code == 1008
+
+    timeline = []
+    original_commit = Session.commit
+    original_emit = manager.emit
+
+    def commit(db):
+        original_commit(db)
+        timeline.append("commit")
+
+    def emit(event):
+        assert timeline[-1] == "commit"
+        timeline.append(event.type)
+        original_emit(event)
+
+    with client.websocket_connect("/ws/tickets", headers=tokens["ADMIN"]) as socket:
+        socket.send_text("ping")
+        assert socket.receive_json() == {"type": "pong"}
+        with patch.object(Session, "commit", autospec=True, side_effect=commit), \
+                patch.object(manager, "emit", side_effect=emit) as publisher:
+            ticket = make_ticket(request)
+            assert timeline == ["commit", "ticket.created"]
+            publisher.assert_called_once()
+            assert socket.receive_json() == {
+                "type": "ticket.created", "ticket_id": ticket["id"], "asset_id": None,
+                "is_internal": False, "data": {"status": "OPEN"},
+            }
+            path = f"/tickets/{ticket['id']}"
+            actions = [
+                ("PATCH", path + "/assign", {"assignee_id": ids["SUPPORT"]}, "ticket.assigned"),
+                ("PATCH", path + "/status", {"status": "IN_PROGRESS"}, "ticket.status_changed"),
+                ("POST", path + "/comments", {"body": "Public update"}, "ticket.comment_added"),
+            ]
+            for method, target, body, event_type in actions:
+                request("SUPPORT", method, target, 201 if method == "POST" else 200, json=body)
+                assert timeline[-2:] == ["commit", event_type]
+                message = socket.receive_json()
+                assert message["type"] == event_type and message["ticket_id"] == ticket["id"]
+
+        # Every write has already flushed before the injected commit failure.
+        before = connection.execute(select(Ticket.__table__).order_by(Ticket.id)).all()
+        comments = connection.execute(select(TicketComment.__table__)).all()
+        failures = [
+            ("POST", "/tickets", {"title": "Rollback", "description": "Rollback"}),
+            ("PATCH", path + "/assign", {"assignee_id": ids["ADMIN"]}),
+            ("PATCH", path + "/status", {"status": "RESOLVED"}),
+            ("POST", path + "/comments", {"body": "Rolled back"}),
+        ]
+        with patch.object(manager, "emit", wraps=manager.emit) as publisher, \
+                patch.object(Session, "commit", side_effect=SQLAlchemyError("Injected failure")) as failed:
+            for method, target, body in failures:
+                request("SUPPORT", method, target, 503, json=body)
+            assert failed.call_count == len(failures)
+            publisher.assert_not_called()
+        assert connection.execute(select(Ticket.__table__).order_by(Ticket.id)).all() == before
+        assert connection.execute(select(TicketComment.__table__)).all() == comments
+
+
+def test_reports_and_csv_formula_escaping(api):
+    request, _, _, _, connection = api
+    initial = request("ADMIN", "GET", "/reports/summary")
+    ticket_ids, asset_ids = [], []
+    prefixes = ("=", "+", "-", "@", "\t", "\r")
+    for prefix_index, prefix in enumerate(prefixes):
+        value = prefix + "SUM(1,2)"
+        ticket = make_ticket(request, title=value, description=value)
+        asset = request("ADMIN", "POST", "/assets", 201, json=asset_payload(
+            str(prefix_index), name=value,
+        ))
+        ticket_ids.append(ticket["id"])
+        asset_ids.append(asset["id"])
+        # API text fields trim leading whitespace. Persist raw legacy values to exercise
+        # the export boundary for tab and carriage-return prefixes as well.
+        if prefix in ("\t", "\r"):
+            connection.execute(update(Ticket).where(Ticket.id == ticket["id"]).values(
+                title=value, description=value,
+            ))
+            connection.execute(update(AssetModel).where(AssetModel.id == asset["id"]).values(
+                name=value,
+            ))
+    for suffix in ("summary", "tickets.csv", "assets.csv"):
+        request("EMPLOYEE", "GET", "/reports/" + suffix, 403)
+    for role in ("ADMIN", "SUPPORT"):
+        summary = request(role, "GET", "/reports/summary")
+        assert summary["tickets"]["total"] == initial["tickets"]["total"] + len(prefixes)
+        assert summary["assets"]["total"] == initial["assets"]["total"] + len(prefixes)
+        assert summary["tickets"]["by_status"]["OPEN"] == initial["tickets"]["by_status"]["OPEN"] + len(prefixes)
+        assert summary["tickets"]["by_sla_status"]["ON_TRACK"] == initial["tickets"]["by_sla_status"]["ON_TRACK"] + len(prefixes)
+        assert summary["assets"]["by_status"]["AVAILABLE"] == initial["assets"]["by_status"]["AVAILABLE"] + len(prefixes)
+        for filename, fields in (("tickets.csv", ("title", "description")),
+                                 ("assets.csv", ("name",))):
+            response = request(role, "GET", "/reports/" + filename)
+            assert response.headers["content-disposition"] == f'attachment; filename="{filename}"'
+            expected_ids = ticket_ids if filename == "tickets.csv" else asset_ids
+            rows = [row for row in csv.DictReader(StringIO(response.text, newline=""))
+                    if int(row["id"]) in expected_ids]
+            assert len(rows) == len(prefixes)
+            for field in fields:
+                assert [row[field] for row in rows] == ["'" + prefix + "SUM(1,2)" for prefix in prefixes]
+
+
+def test_admin_user_management(api):
+    request, ids, *_ = api
+    admin = ids["ADMIN"]
+    employee = ids["EMPLOYEE"]
+    role_path = f"/admin/users/{employee}/role"
+    status_path = f"/admin/users/{employee}/status"
+    for role in ("SUPPORT", "EMPLOYEE"):
+        request(role, "GET", "/admin/users", 403)
+        request(role, "PATCH", role_path, 403, json={"role": "SUPPORT"})
+        request(role, "PATCH", status_path, 403, json={"is_active": False})
+    request("EMPLOYEE", "GET", "/users", 403)
+    directory = request("SUPPORT", "GET", "/users")
+    assert {row["id"] for row in directory} >= set(ids.values())
+    page = request("ADMIN", "GET", "/admin/users?role=EMPLOYEE&is_active=true&limit=1")
+    assert page["total"] >= 1 and page["items"][0]["role"] == "EMPLOYEE"
+    assert page["items"][0]["is_active"] is True
+    assert request("ADMIN", "PATCH", role_path, json={"role": "SUPPORT"})["role"] == "SUPPORT"
+    assert request("EMPLOYEE", "GET", "/auth/me")["role"] == "SUPPORT"
+    assert request("ADMIN", "PATCH", status_path, json={"is_active": False})["is_active"] is False
+    request("EMPLOYEE", "GET", "/auth/me", 401)
+    request("ADMIN", "PATCH", role_path, 409, json={"role": "EMPLOYEE"})
+    assert request("ADMIN", "PATCH", status_path, json={"is_active": True})["is_active"] is True
+    assert request("ADMIN", "PATCH", role_path, json={"role": "EMPLOYEE"})["role"] == "EMPLOYEE"
+    request("ADMIN", "PATCH", f"/admin/users/{admin}/status", 409, json={"is_active": False})
+    request("ADMIN", "PATCH", f"/admin/users/{admin}/role", 409, json={"role": "SUPPORT"})
+    assert request("ADMIN", "GET", "/auth/me")["role"] == "ADMIN"
+
+
+def test_cached_holiday_fallback(api):
+    request, *_ = api
+    path = "/holidays?year=2026&country_code=de"
+    sample = {"date": "2026-01-01", "name": "New Year's Day", "localName": "Neujahr",
+              "countryCode": "DE", "global": True, "types": ["Public"]}
+    with patch.dict(holiday_client._cache, clear=True), \
+            patch.object(holiday_client, "monotonic", return_value=100) as clock, \
+            patch.object(httpx.AsyncClient, "get") as fetch:
+        request(None, "GET", path, 401)
+        for query in ("country_code=DEU", "year=0", "year=10000"):
+            request("EMPLOYEE", "GET", "/holidays?" + query, 422)
+        fetch.assert_not_awaited()
+        url = f"{holiday_client.NAGER_URL}/2026/DE"
+        fetch.return_value = httpx.Response(200, json=[sample], request=httpx.Request("GET", url))
+        live = request("EMPLOYEE", "GET", path)
+        assert live["source"] == "live" and live["data_available"]
+        assert live["holidays"][0]["date"] == sample["date"]
+        assert request("SUPPORT", "GET", "/holidays?year=2026&country_code=DE") == live
+        fetch.assert_awaited_once_with(url)
+        clock.return_value += holiday_client.CACHE_TTL_SECONDS + 1
+        fetch.side_effect = httpx.ReadTimeout("Injected timeout")
+        stale = request("ADMIN", "GET", path)
+        assert stale["source"] == "fallback" and stale["data_available"]
+        assert stale["holidays"] == live["holidays"]
+        assert request("EMPLOYEE", "GET", path) == stale
+        assert fetch.await_count == 2
+        cold = request("SUPPORT", "GET", "/holidays?year=2026&country_code=IN")
+        assert cold["source"] == "fallback" and not cold["data_available"]
+        assert cold["holidays"] == []
