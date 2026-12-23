@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useAuth } from '../context/AuthContext.jsx';
 import AssetsView from './AssetsView.jsx';
 import HolidaysView from './HolidaysView.jsx';
+import ReportsView from './ReportsView.jsx';
 import { clearSocketAuthNotice } from '../hooks/useTicketSocket.js';
 
 const connectionLabels = {
@@ -17,6 +18,8 @@ export default function AppShell({ connectionState, onReconnect, liveNotice, chi
   const [section, setSection] = useState('Tickets');
   const [visited, setVisited] = useState([]);
   const sections = ['Tickets', 'Assets', 'Holidays'];
+  const canViewReports = user.role === 'ADMIN' || user.role === 'SUPPORT';
+  if (canViewReports) sections.push('Reports');
   if (user.role === 'ADMIN') sections.push('Admin');
   const activeSection = sections.includes(section) ? section : 'Tickets';
   const initials = user.full_name.trim().split(/\s+/).slice(0, 2).map((name) => name[0]).join('').toUpperCase();
@@ -57,10 +60,11 @@ export default function AppShell({ connectionState, onReconnect, liveNotice, chi
         <div hidden={activeSection !== 'Tickets'}>{children}</div>
         {visited.includes('Assets') && <div hidden={activeSection !== 'Assets'}><AssetsView /></div>}
         {visited.includes('Holidays') && <div hidden={activeSection !== 'Holidays'}><HolidaysView /></div>}
+        {canViewReports && visited.includes('Reports') && <div hidden={activeSection !== 'Reports'}><ReportsView /></div>}
         {activeSection === 'Admin' && (
           <section className="panel empty-panel">
             <h1>{activeSection}</h1>
-            <p className="muted">User management is planned for Day 5.</p>
+            <p className="muted">User management is planned for Step 5.4.</p>
             <button type="button" onClick={() => setSection('Tickets')}>Back to tickets</button>
           </section>
         )}

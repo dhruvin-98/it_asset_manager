@@ -119,8 +119,31 @@ const appStyles = `
   .comment-list li { padding: 12px; border-radius: 8px; background: #f5f8fa; font-size: .8rem; }
   .comment-list p { margin: 8px 0; }
   .empty-panel { text-align: center; padding: 52px 20px; }
+  .reports-view { display: grid; gap: 20px; }
+  .reports-view .queue-heading { margin-bottom: 0; }
+  .report-actions { gap: 10px; }
+  .report-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 16px; margin: 0; }
+  .report-kpi { padding: 20px; border-top: 3px solid #17627b; }
+  .report-kpi dt { color: var(--muted); font-size: .85rem; font-weight: 650; }
+  .report-kpi dd { margin: 8px 0 0; color: var(--ink); font-size: 2rem; font-weight: 750; letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
+  .report-empty { margin-top: 16px; color: var(--muted); border: 1px solid var(--line); background: #f5f8fa; }
+  .report-section { margin-top: 28px; }
+  .report-section h2 { margin: 0 0 14px; font-size: 1.25rem; letter-spacing: -.025em; }
+  .report-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .report-breakdown { padding: 20px; }
+  .report-breakdown h3 { margin: 0 0 18px; font-size: 1rem; }
+  .report-bars { list-style: none; padding: 0; margin: 0; display: grid; gap: 13px; }
+  .report-bar-label { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: .82rem; color: var(--muted); }
+  .report-bar-label strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+  .report-bar-track { margin-top: 6px; height: 9px; border-radius: 5px; background: #e9eff3; overflow: hidden; }
+  .report-bar-fill { height: 100%; border-radius: inherit; background: #267b91; }
+  .report-bar-fill.sla.on_track, .report-bar-fill.sla.met { background: #2b8a5a; }
+  .report-bar-fill.sla.at_risk, .report-bar-fill.priority.high { background: #ad7518; }
+  .report-bar-fill.sla.breached, .report-bar-fill.sla.met_late, .report-bar-fill.priority.critical { background: #bc4651; }
   @media (max-width: 1050px) { .queue-layout.with-panel { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 760px) {
+    .report-grid { grid-template-columns: minmax(0, 1fr); }
+    .report-actions button { flex: 1 1 auto; }
     .auth-screen { grid-template-columns: 1fr; }
     .auth-brand { padding: 30px 24px; }
     .auth-brand h1 { margin: 15px 0 6px; font-size: 1.85rem; }
