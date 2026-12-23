@@ -140,8 +140,25 @@ const appStyles = `
   .report-bar-fill.sla.on_track, .report-bar-fill.sla.met { background: #2b8a5a; }
   .report-bar-fill.sla.at_risk, .report-bar-fill.priority.high { background: #ad7518; }
   .report-bar-fill.sla.breached, .report-bar-fill.sla.met_late, .report-bar-fill.priority.critical { background: #bc4651; }
+  .admin-filters { grid-template-columns: minmax(180px, 1.35fr) minmax(115px, .75fr) minmax(115px, .75fr) auto; }
+  .admin-filters .action-row { justify-content: flex-end; }
+  .admin-filters input[type="search"] { padding: 9px 10px; }
+  .admin-table td:first-child { min-width: 220px; overflow-wrap: anywhere; }
+  .admin-table select { width: 100%; min-width: 125px; border: 1px solid #c8d5df; border-radius: 7px; background: #fff; padding: 9px 10px; color: var(--ink); font: inherit; }
+  .admin-table select:disabled { background: #f5f7f9; color: var(--muted); }
+  .admin-you { margin-left: 8px; color: var(--muted); font-size: .72rem; font-weight: 600; }
+  .admin-danger { color: #982b32; border-color: #e6c5c8; }
+  .admin-danger:hover:not(:disabled) { background: #fff0f0; }
+  .admin-danger-button { background: #982b32; }
+  .admin-danger-button:hover:not(:disabled) { background: #7c242a; }
+  .admin-table .admin-confirmation-row td { padding: 0 16px 15px; border-top: 0; }
+  .admin-confirmation { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; border: 1px solid #ecd69d; background: #fff8e8; border-radius: 8px; padding: 16px; }
+  .admin-confirmation p { margin: 5px 0 0; color: #795006; line-height: 1.4; }
   @media (max-width: 1050px) { .queue-layout.with-panel { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 760px) {
+    .admin-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .admin-filters label:first-child, .admin-filters .action-row { grid-column: 1 / -1; }
+    .admin-filters .action-row { justify-content: flex-start; }
     .report-grid { grid-template-columns: minmax(0, 1fr); }
     .report-actions button { flex: 1 1 auto; }
     .auth-screen { grid-template-columns: 1fr; }

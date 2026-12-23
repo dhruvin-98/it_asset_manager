@@ -3,6 +3,7 @@ import { useAuth } from '../context/AuthContext.jsx';
 import AssetsView from './AssetsView.jsx';
 import HolidaysView from './HolidaysView.jsx';
 import ReportsView from './ReportsView.jsx';
+import AdminView from './AdminView.jsx';
 import { clearSocketAuthNotice } from '../hooks/useTicketSocket.js';
 
 const connectionLabels = {
@@ -61,13 +62,7 @@ export default function AppShell({ connectionState, onReconnect, liveNotice, chi
         {visited.includes('Assets') && <div hidden={activeSection !== 'Assets'}><AssetsView /></div>}
         {visited.includes('Holidays') && <div hidden={activeSection !== 'Holidays'}><HolidaysView /></div>}
         {canViewReports && visited.includes('Reports') && <div hidden={activeSection !== 'Reports'}><ReportsView /></div>}
-        {activeSection === 'Admin' && (
-          <section className="panel empty-panel">
-            <h1>{activeSection}</h1>
-            <p className="muted">User management is planned for Step 5.4.</p>
-            <button type="button" onClick={() => setSection('Tickets')}>Back to tickets</button>
-          </section>
-        )}
+        {user.role === 'ADMIN' && visited.includes('Admin') && <div hidden={activeSection !== 'Admin'}><AdminView /></div>}
       </main>
       <div role="status" aria-live="polite" aria-atomic="true"
         style={{ position: 'fixed', bottom: 16, right: 16, maxWidth: 'min(360px, calc(100vw - 32px))', zIndex: 10, pointerEvents: 'none' }}>

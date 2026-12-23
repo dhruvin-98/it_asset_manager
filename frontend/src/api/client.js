@@ -149,6 +149,16 @@ export const usersApi = {
   deactivate: (id) => request(`/users/${id}`, { method: 'DELETE' }),
 };
 
+export const adminUsersApi = {
+  list: (query, options = {}) => request('/admin/users', { ...options, query }),
+  updateRole: (id, role, options = {}) => request(`/admin/users/${id}/role`, {
+    ...options, method: 'PATCH', body: { role },
+  }),
+  updateStatus: (id, is_active, options = {}) => request(`/admin/users/${id}/status`, {
+    ...options, method: 'PATCH', body: { is_active },
+  }),
+};
+
 export const assetsApi = {
   list: (query) => request('/assets', { query }),
   get: (id) => request(`/assets/${id}`),
