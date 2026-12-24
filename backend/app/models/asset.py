@@ -28,6 +28,7 @@ class AssetStatus(str, Enum):
     ASSIGNED = "ASSIGNED"
     MAINTENANCE = "MAINTENANCE"
     RETIRED = "RETIRED"
+    LOST = "LOST"
 
 
 class AssetModel(Base):  # pylint: disable=too-few-public-methods

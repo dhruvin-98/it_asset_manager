@@ -20,6 +20,7 @@ const EVENT_LABELS = {
   'ticket.created': 'New ticket created',
   'ticket.status_changed': 'Status updated',
   'ticket.assigned': 'Assignment updated',
+  'ticket.priority_changed': 'Priority updated',
   'ticket.comment_added': 'New comment',
 };
 
@@ -38,6 +39,7 @@ function ticketError(error, mutation = false) {
 
 function TicketActions({ ticket, role, onRefresh, unavailable }) {
   const [status, setStatus] = useState('');
+  const [priority, setPriority] = useState('');
   const [assignee, setAssignee] = useState('');
   const [users, setUsers] = useState([]);
   const [usersLoading, setUsersLoading] = useState(true);
@@ -48,6 +50,7 @@ function TicketActions({ ticket, role, onRefresh, unavailable }) {
   const [notice, setNotice] = useState('');
   const transitions = STATUS_TRANSITIONS[ticket.status] || [];
   const canClose = role === 'ADMIN';
+  const canEditPriority = canClose && !['RESOLVED', 'CLOSED'].includes(ticket.status);
   const allowedStatuses = transitions.filter((option) => canClose || option !== 'CLOSED');
   const availableAssignees = users.filter((user) => user.id !== ticket.assignee_id);
   const selectedStatus = allowedStatuses.includes(status) ? status : '';
@@ -89,6 +92,10 @@ function TicketActions({ ticket, role, onRefresh, unavailable }) {
         await ticketsApi.updateStatus(ticket.id, value);
         setStatus('');
         setNotice('Ticket status updated.');
+      } else if (action === 'priority') {
+        await ticketsApi.updatePriority(ticket.id, value);
+        setPriority('');
+        setNotice('Ticket priority and SLA updated.');
       } else {
         await ticketsApi.assign(ticket.id, Number(value));
         setAssignee('');
@@ -125,6 +132,14 @@ function TicketActions({ ticket, role, onRefresh, unavailable }) {
           <button type="submit" disabled={Boolean(pending) || unavailable || !selectedStatus}>{pending === 'status' ? 'Updating…' : 'Update status'}</button>
         </form>
       ) : <p className="muted">Closed tickets have no further status transitions.</p>}
+
+      {canEditPriority && <form className="form-stack" style={{ marginTop: 16, gap: 10 }} onSubmit={(event) => { event.preventDefault(); save('priority', priority); }}>
+        <label>Change priority<select value={priority} disabled={Boolean(pending)} onChange={(event) => setPriority(event.target.value)}>
+          <option value="">Select priority</option>
+          {PRIORITIES.filter((option) => option !== ticket.priority).map((option) => <option key={option} value={option}>{labelFor(option)}</option>)}
+        </select></label>
+        <button type="submit" disabled={Boolean(pending) || unavailable || !priority || priority === ticket.priority}>{pending === 'priority' ? 'Updating…' : 'Update priority'}</button>
+      </form>}
 
       <form className="form-stack" style={{ marginTop: 16, gap: 10 }} onSubmit={(event) => { event.preventDefault(); save('assign', selectedAssignee); }}>
         <label>{ticket.assignee_id ? 'Reassign ticket' : 'Assign ticket'}

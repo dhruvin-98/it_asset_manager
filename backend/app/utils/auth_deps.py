@@ -12,8 +12,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database.connection import get_db
-from app.models import User, UserRole
-from app.utils.exceptions import DatabaseUnavailableError, ForbiddenError, UnauthorizedError
+from app.models import RevokedToken, User, UserRole
+from app.services.audit_service import record_activity
+from app.utils.exceptions import (
+    AppBaseException, DatabaseUnavailableError, ForbiddenError, UnauthorizedError,
+)
 from app.utils.logger import get_logger
 from app.utils.security import decode_access_token
 
@@ -36,6 +39,8 @@ def get_current_user(
     if not 0 < user_id <= 2_147_483_647:
         raise UnauthorizedError()
     try:
+        if db.get(RevokedToken, payload["jti"]) is not None:
+            raise UnauthorizedError()
         user = db.scalar(select(User).where(User.id == user_id, User.is_active.is_(True)))
     except SQLAlchemyError as exc:
         get_logger().error("Current user lookup failed.")
@@ -47,16 +52,45 @@ def get_current_user(
 
 def require_roles(*allowed_roles: UserRole):
     """Build a dependency that permits only the supplied database roles."""
-    def check_role(current_user: Annotated[User, Depends(get_current_user)]) -> User:
+    def check_role(
+        current_user: Annotated[User, Depends(get_current_user)],
+        db: Annotated[Session, Depends(get_db)],
+    ) -> User:
         if current_user.role not in allowed_roles:
+            try:
+                record_activity(db, current_user.id, "authorize_role", "auth", outcome="FAILURE",
+                                error_code="FORBIDDEN")
+                db.commit()
+            except SQLAlchemyError:
+                db.rollback()
+                get_logger().error("Role denial audit could not be persisted.")
             raise ForbiddenError()
         return current_user
 
     return check_role
 
 
+def _record_failed_action(function, arguments: dict, error: AppBaseException) -> None:
+    """Best-effort audit of rejected business operations after rollback."""
+    db = arguments.get("db")
+    if db is None or isinstance(error, DatabaseUnavailableError):
+        return
+    actor = arguments.get("current_user") or arguments.get("_current_user")
+    actor_id = actor.id if actor else None
+    entity_type = function.__module__.rsplit(".", 1)[-1].removesuffix("s")
+    entity_id = arguments.get(f"{entity_type}_id")
+    try:
+        db.rollback()
+        record_activity(db, actor_id, function.__name__, entity_type,
+                        entity_id, outcome="FAILURE", error_code=error.error_code)
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        get_logger().error("Rejected action audit could not be persisted.")
+
+
 def log_activity(function):
-    """Log action start and completion for synchronous or async functions."""
+    """Log action boundaries and rejected calls; successful writes audit within transactions."""
     if iscoroutinefunction(function):
         @wraps(function)
         async def async_wrapper(*args, **kwargs):
@@ -64,6 +98,9 @@ def log_activity(function):
             logger.info("Action started: %s", function.__qualname__)
             try:
                 return await function(*args, **kwargs)
+            except AppBaseException as exc:
+                _record_failed_action(function, kwargs, exc)
+                raise
             finally:
                 logger.info("Action finished: %s", function.__qualname__)
 
@@ -75,6 +112,9 @@ def log_activity(function):
         logger.info("Action started: %s", function.__qualname__)
         try:
             return function(*args, **kwargs)
+        except AppBaseException as exc:
+            _record_failed_action(function, kwargs, exc)
+            raise
         finally:
             logger.info("Action finished: %s", function.__qualname__)
 

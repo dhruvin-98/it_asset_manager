@@ -49,9 +49,9 @@ class AssetReturnRequest(BaseModel):
     """Accept return notes and the asset's post-return status."""
 
     notes: str | None = None
-    status: Literal[AssetStatus.AVAILABLE, AssetStatus.MAINTENANCE, AssetStatus.RETIRED] = (
-        AssetStatus.AVAILABLE
-    )
+    status: Literal[
+        AssetStatus.AVAILABLE, AssetStatus.MAINTENANCE, AssetStatus.RETIRED, AssetStatus.LOST
+    ] = AssetStatus.AVAILABLE
 
 
 class AssetResponse(BaseModel):

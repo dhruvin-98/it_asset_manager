@@ -15,7 +15,7 @@ from app.schemas.asset import (
 )
 from app.services import asset_service
 from app.utils.auth_deps import get_current_user, log_activity, require_roles
-from app.utils.exceptions import DatabaseUnavailableError, NotFoundError
+from app.utils.exceptions import DatabaseUnavailableError, ForbiddenError, NotFoundError
 from app.utils.logger import get_logger
 
 
@@ -28,9 +28,9 @@ AssetId = Annotated[int, Path(ge=1, le=2_147_483_647)]
 DbSession = Annotated[Session, Depends(get_db)]
 
 
-@router.get("", dependencies=[Depends(get_current_user)])
-def list_assets(
-    db: DbSession,
+@router.get("")
+def list_assets(  # pylint: disable=too-many-arguments
+    db: DbSession, current_user: CurrentUser, *,
     category: AssetCategory | None = None, status: AssetStatus | None = None,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
@@ -38,7 +38,8 @@ def list_assets(
     """Return a page of assets matching optional inventory filters."""
     try:
         assets = asset_repo.list_assets(
-            db, category=category, status=status, offset=offset, limit=limit
+            db, category=category, status=status, offset=offset, limit=limit,
+            assigned_user_id=current_user.id if current_user.role == UserRole.EMPLOYEE else None,
         )
     except SQLAlchemyError as exc:
         get_logger().error("Asset list lookup failed.")
@@ -47,13 +48,13 @@ def list_assets(
 
 
 @router.get("/{asset_id}")
-def get_asset(asset_id: AssetId, _current_user: CurrentUser, db: DbSession) -> AssetDetailResponse:
+def get_asset(asset_id: AssetId, current_user: CurrentUser, db: DbSession) -> AssetDetailResponse:
     """Return asset details, its active assignment and history count."""
     try:
         asset = asset_repo.get_by_id(db, asset_id)
         if asset is None:
             raise NotFoundError("Asset not found.")
-        history = asset_repo.list_assignment_history(db, asset_id)
+        history = _visible_history(db, asset_id, current_user)
     except SQLAlchemyError as exc:
         get_logger().error("Asset detail lookup failed.")
         raise DatabaseUnavailableError() from exc
@@ -68,19 +69,20 @@ def get_asset(asset_id: AssetId, _current_user: CurrentUser, db: DbSession) -> A
 @router.post("", status_code=http_status.HTTP_201_CREATED)
 @log_activity
 def create_asset(
-    request: AssetCreateRequest, _current_user: AdminUser, db: DbSession
+    request: AssetCreateRequest, current_user: AdminUser, db: DbSession
 ) -> AssetResponse:
     """Create a validated inventory asset as an administrator."""
-    return AssetResponse.model_validate(asset_service.create_asset(db, request))
+    return AssetResponse.model_validate(asset_service.create_asset(db, request, current_user.id))
 
 
 @router.put("/{asset_id}")
 @log_activity
 def update_asset(
-    asset_id: AssetId, request: AssetUpdateRequest, _current_user: AdminUser, db: DbSession
+    asset_id: AssetId, request: AssetUpdateRequest, current_user: AdminUser, db: DbSession
 ) -> AssetResponse:
     """Apply an administrator's partial inventory update."""
-    return AssetResponse.model_validate(asset_service.update_asset(db, asset_id, request))
+    asset = asset_service.update_asset(db, asset_id, request, current_user.id)
+    return AssetResponse.model_validate(asset)
 
 
 @router.post("/{asset_id}/assign")
@@ -106,24 +108,36 @@ def reassign_asset(
 @router.post("/{asset_id}/return")
 @log_activity
 def return_asset(
-    asset_id: AssetId, _current_user: StaffUser, db: DbSession,
+    asset_id: AssetId, current_user: StaffUser, db: DbSession,
     request: AssetReturnRequest | None = None,
 ) -> AssetAssignmentResponse:
     """Return an assigned asset and record its next status."""
-    assignment = asset_service.return_asset(db, asset_id, request or AssetReturnRequest())
+    assignment = asset_service.return_asset(
+        db, asset_id, request or AssetReturnRequest(), current_user.id,
+    )
     return AssetAssignmentResponse.model_validate(assignment)
 
 
 @router.get("/{asset_id}/history")
 def get_history(
-    asset_id: AssetId, _current_user: CurrentUser, db: DbSession
+    asset_id: AssetId, current_user: CurrentUser, db: DbSession
 ) -> list[AssetAssignmentResponse]:
     """Return an existing asset's complete assignment history in chronological order."""
     try:
         if asset_repo.get_by_id(db, asset_id) is None:
             raise NotFoundError("Asset not found.")
-        history = asset_repo.list_assignment_history(db, asset_id)
+        history = _visible_history(db, asset_id, current_user)
     except SQLAlchemyError as exc:
         get_logger().error("Asset history lookup failed.")
         raise DatabaseUnavailableError() from exc
     return [AssetAssignmentResponse.model_validate(assignment) for assignment in history]
+
+
+def _visible_history(db: Session, asset_id: int, actor: User):
+    """Allow employees only their own history for a currently assigned asset."""
+    history = asset_repo.list_assignment_history(db, asset_id)
+    if actor.role == UserRole.EMPLOYEE:
+        if not any(item.returned_at is None and item.user_id == actor.id for item in history):
+            raise ForbiddenError("You do not have access to this asset.")
+        return [item for item in history if item.user_id == actor.id]
+    return history

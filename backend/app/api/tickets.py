@@ -9,7 +9,8 @@ from app.database.connection import get_db
 from app.models import Ticket, TicketCategory, TicketPriority, TicketStatus, User, UserRole
 from app.schemas.ticket import (
     TicketAssignRequest, TicketCommentCreateRequest, TicketCommentResponse,
-    TicketCreateRequest, TicketResponse, TicketStatusUpdateRequest,
+    TicketCreateRequest, TicketHistoryResponse, TicketPriorityUpdateRequest,
+    TicketResponse, TicketStatusUpdateRequest,
 )
 from app.services import ticket_service
 from app.services.sla_engine import calculate_sla
@@ -20,6 +21,7 @@ router = APIRouter(prefix="/tickets", tags=["Tickets"])
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
 EmployeeUser = Annotated[User, Depends(require_roles(UserRole.EMPLOYEE))]
+AdminUser = Annotated[User, Depends(require_roles(UserRole.ADMIN))]
 StaffUser = Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.SUPPORT))]
 TicketId = Annotated[int, Path(ge=1, le=2_147_483_647)]
 DbSession = Annotated[Session, Depends(get_db)]
@@ -85,6 +87,28 @@ def assign_ticket(
     """Assign a ticket to an eligible staff member."""
     ticket = ticket_service.assign_ticket(db, ticket_id, request.assignee_id, current_user)
     return _mutation_response(ticket)
+
+
+@router.patch("/{ticket_id}/priority")
+@log_activity
+def update_ticket_priority(
+    ticket_id: TicketId, request: TicketPriorityUpdateRequest,
+    current_user: AdminUser, db: DbSession,
+) -> TicketResponse:
+    """Override priority and calculate the deadline from the original creation time."""
+    ticket = ticket_service.update_priority(db, ticket_id, request.priority, current_user)
+    return _mutation_response(ticket)
+
+
+@router.get("/{ticket_id}/history")
+def list_history(
+    ticket_id: TicketId, current_user: CurrentUser, db: DbSession,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> list[TicketHistoryResponse]:
+    """Return paginated field changes within the caller's ticket scope."""
+    history = ticket_service.list_ticket_history(db, ticket_id, current_user, offset, limit)
+    return [TicketHistoryResponse.model_validate(item) for item in history]
 
 
 @router.get("/{ticket_id}/comments")

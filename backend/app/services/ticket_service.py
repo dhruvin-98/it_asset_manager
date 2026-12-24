@@ -10,15 +10,16 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models import (
-    AssetStatus, Ticket, TicketCategory, TicketComment, TicketPriority, TicketStatus,
+    AssetStatus, Ticket, TicketCategory, TicketComment, TicketHistory, TicketPriority, TicketStatus,
     User, UserRole,
 )
 from app.repositories import asset_repo, ticket_repo
+from app.services.audit_service import record_activity, record_ticket_change
 from app.services.sla_engine import SLAResult, calculate_sla as compute_sla_summary
 from app.services.ticket_classifier import classify_ticket
 from app.services.ws_manager import OperationalEvent, emit_after_commit
 from app.utils.exceptions import (
-    DatabaseUnavailableError, ForbiddenError, NotFoundError, ValidationError,
+    ConflictError, DatabaseUnavailableError, ForbiddenError, NotFoundError, ValidationError,
 )
 from app.utils.logger import get_logger
 
@@ -100,6 +101,19 @@ def _require_assignee(db: Session, assignee_id: int) -> None:
         raise ValidationError("Ticket assignee must be support staff or an administrator.")
 
 
+def _validate_ticket_asset(db: Session, asset_id: int, requester: User) -> None:
+    """Lock a linked asset and verify employee ownership before creation."""
+    asset = asset_repo.get_by_id(db, asset_id, for_update=True)
+    if asset is None:
+        raise NotFoundError("Asset not found.")
+    if requester.role == UserRole.EMPLOYEE:
+        assignment = asset_repo.get_active_assignment(db, asset_id)
+        if assignment is None or assignment.user_id != requester.id:
+            raise ForbiddenError("You do not have access to this asset.")
+    if asset.status == AssetStatus.RETIRED:
+        raise ValidationError("Retired assets cannot be linked to new tickets.")
+
+
 def _with_sla(ticket: Ticket, *, now: datetime) -> TicketRead:
     """Attach the existing SLA calculation to a ticket read."""
     summary = compute_sla_summary(
@@ -164,6 +178,19 @@ def list_ticket_comments(db: Session, ticket_id: int, actor: User) -> Sequence[T
         raise DatabaseUnavailableError() from exc
 
 
+def list_ticket_history(
+    db: Session, ticket_id: int, actor: User, offset: int, limit: int,
+) -> Sequence[TicketHistory]:
+    """Return field changes only to a user currently authorized for the ticket."""
+    try:
+        _require_access(_require_ticket(db, ticket_id), actor)
+        return db.scalars(select(TicketHistory).where(TicketHistory.ticket_id == ticket_id)
+                          .order_by(TicketHistory.id).offset(offset).limit(limit)).all()
+    except SQLAlchemyError as exc:
+        get_logger().error("Ticket history lookup failed.")
+        raise DatabaseUnavailableError() from exc
+
+
 def create_ticket(  # pylint: disable=too-many-arguments
     db: Session, requester_id: int, title: str, description: str, *,
     category: TicketCategory | None = None, priority: TicketPriority | None = None,
@@ -173,13 +200,9 @@ def create_ticket(  # pylint: disable=too-many-arguments
     with _transaction(db):
         if not title.strip() or not description.strip():
             raise ValidationError("Ticket title and description must not be blank.")
-        _require_active_user(db, requester_id)
+        requester = _require_active_user(db, requester_id)
         if asset_id is not None:
-            asset = asset_repo.get_by_id(db, asset_id, for_update=True)
-            if asset is None:
-                raise NotFoundError("Asset not found.")
-            if asset.status == AssetStatus.RETIRED:
-                raise ValidationError("Retired assets cannot be linked to new tickets.")
+            _validate_ticket_asset(db, asset_id, requester)
         if assignee_id is not None:
             _require_assignee(db, assignee_id)
         if category is None or priority is None:
@@ -195,6 +218,11 @@ def create_ticket(  # pylint: disable=too-many-arguments
         )
         db.add(ticket)
         db.flush()
+        record_ticket_change(db, ticket.id, requester_id, "created",
+                             old_value=None, new_value="OPEN")
+        record_ticket_change(db, ticket.id, requester_id, "priority",
+                             old_value=None, new_value=ticket.priority.value)
+        record_activity(db, requester_id, "create_ticket", "ticket", ticket.id)
         event = OperationalEvent(
             "ticket.created", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
             assignee_id=ticket.assignee_id,
@@ -215,6 +243,7 @@ def transition_status(db: Session, ticket_id: int, new_status: TicketStatus, act
         if new_status == TicketStatus.CLOSED and actor.role != UserRole.ADMIN:
             raise ForbiddenError("Only administrators may close tickets.")
 
+        previous_status = ticket.status
         now = datetime.now(UTC)
         if new_status == TicketStatus.RESOLVED:
             ticket.resolved_at = now
@@ -228,6 +257,9 @@ def transition_status(db: Session, ticket_id: int, new_status: TicketStatus, act
         ticket.status = new_status
         ticket.updated_at = now
         db.flush()
+        record_ticket_change(db, ticket.id, actor.id, "status",
+                             old_value=previous_status.value, new_value=new_status.value)
+        record_activity(db, actor.id, "update_ticket_status", "ticket", ticket.id)
         event = OperationalEvent(
             "ticket.status_changed", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
             assignee_id=ticket.assignee_id,
@@ -248,10 +280,39 @@ def assign_ticket(db: Session, ticket_id: int, assignee_id: int, actor: User) ->
         ticket.assignee_id = assignee_id
         ticket.updated_at = datetime.now(UTC)
         db.flush()
+        record_ticket_change(
+            db, ticket.id, actor.id, "assignee_id",
+            old_value=str(previous_assignee_id) if previous_assignee_id is not None else None,
+            new_value=str(assignee_id),
+        )
+        record_activity(db, actor.id, "assign_ticket", "ticket", ticket.id)
         event = OperationalEvent(
             "ticket.assigned", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
             assignee_id=ticket.assignee_id, previous_assignee_id=previous_assignee_id,
             data={"assignee_id": ticket.assignee_id},
+        )
+    emit_after_commit(event)
+    return ticket
+
+
+def update_priority(db: Session, ticket_id: int, priority: TicketPriority, actor: User) -> Ticket:
+    """Update an active ticket's priority while retaining its original SLA start."""
+    with _transaction(db):
+        if not actor.is_active or actor.role != UserRole.ADMIN:
+            raise ForbiddenError("Only administrators may change ticket priority.")
+        ticket = _require_ticket(db, ticket_id, for_update=True)
+        if ticket.status in (TicketStatus.RESOLVED, TicketStatus.CLOSED):
+            raise ConflictError("Resolved or closed tickets cannot change priority.")
+        previous = ticket.priority
+        ticket.priority = priority
+        ticket.updated_at = datetime.now(UTC)
+        db.flush()
+        record_ticket_change(db, ticket.id, actor.id, "priority",
+                             old_value=previous.value, new_value=priority.value)
+        record_activity(db, actor.id, "update_ticket_priority", "ticket", ticket.id)
+        event = OperationalEvent(
+            "ticket.priority_changed", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
+            assignee_id=ticket.assignee_id, data={"priority": priority.value},
         )
     emit_after_commit(event)
     return ticket
@@ -269,6 +330,7 @@ def add_ticket_comment(
         if not body.strip():
             raise ValidationError("Ticket comment body must not be blank.")
         comment = ticket_repo.add_comment(db, ticket_id, actor.id, body, is_internal)
+        record_activity(db, actor.id, "add_comment", "ticket", ticket.id)
         event = OperationalEvent(
             "ticket.comment_added", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
             assignee_id=ticket.assignee_id,

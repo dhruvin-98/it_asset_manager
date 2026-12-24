@@ -19,10 +19,13 @@ from app.api import ws
 from app.database.connection import SessionLocal, get_db, get_engine
 from app.database.seed import STARTER_ACCOUNTS
 from app.main import app
-from app.models import AssetAssignment, AssetModel, Ticket, TicketComment, User, UserRole
+from app.models import (
+    ActivityLog, AssetAssignment, AssetModel, RevokedToken, Ticket, TicketComment, TicketHistory,
+    User, UserRole,
+)
 from app.services import holiday_client
 from app.services.ws_manager import OperationalEvent, manager
-from app.utils.security import hash_password
+from app.utils.security import create_access_token, hash_password
 
 
 def baseline(connection):
@@ -30,7 +33,8 @@ def baseline(connection):
     users = connection.execute(select(User.id, User.email, User.role, User.is_active)
                                .order_by(User.id)).all()
     counts = tuple(connection.scalar(select(func.count()).select_from(model))
-                   for model in (AssetModel, AssetAssignment, Ticket, TicketComment))
+                   for model in (AssetModel, AssetAssignment, Ticket, TicketComment,
+                                 TicketHistory, ActivityLog, RevokedToken))
     return users, counts
 
 
@@ -111,6 +115,98 @@ def test_employee_only_ticket_creation(api):
         assert ticket["requester_id"] == ids["EMPLOYEE"]
         assert connection.scalar(select(func.count()).select_from(Ticket)) == before + 1
         publisher.assert_called_once()
+
+
+def test_asset_privacy_and_lost_status(api):
+    request, ids, *_ = api
+    own = request("ADMIN", "POST", "/assets", 201, json=asset_payload("privacy-own"))
+    other = request("ADMIN", "POST", "/assets", 201, json=asset_payload("privacy-other"))
+    own_path, other_path = f"/assets/{own['id']}", f"/assets/{other['id']}"
+    for path in (own_path, other_path):
+        request("EMPLOYEE", "GET", path, 403)
+        request("EMPLOYEE", "GET", path + "/history", 403)
+    request("ADMIN", "POST", own_path + "/assign", json={"user_id": ids["SUPPORT"], "notes": "private"})
+    request("ADMIN", "POST", own_path + "/reassign", json={"user_id": ids["EMPLOYEE"]})
+    request("ADMIN", "POST", other_path + "/assign", json={"user_id": ids["SUPPORT"]})
+    assert {row["id"] for row in request("EMPLOYEE", "GET", "/assets")} & {own["id"], other["id"]} == {own["id"]}
+    assert request("EMPLOYEE", "GET", own_path)["history_count"] == 1
+    assert all(row["user_id"] == ids["EMPLOYEE"] for row in request("EMPLOYEE", "GET", own_path + "/history"))
+    request("EMPLOYEE", "GET", other_path, 403)
+    request("EMPLOYEE", "GET", other_path + "/history", 403)
+    request("EMPLOYEE", "POST", "/tickets", 403, json={
+        "title": "Unrelated asset", "description": "test", "asset_id": other["id"],
+    })
+    assert len(request("SUPPORT", "GET", own_path + "/history")) == 2
+    request("ADMIN", "POST", own_path + "/return", json={"status": "LOST"})
+    assert request("ADMIN", "GET", own_path)["status"] == "LOST"
+    assert own["id"] in {row["id"] for row in request("ADMIN", "GET", "/assets?status=LOST")}
+    request("EMPLOYEE", "GET", own_path, 403)
+    request("EMPLOYEE", "GET", own_path + "/history", 403)
+    request("ADMIN", "POST", own_path + "/assign", 409, json={"user_id": ids["EMPLOYEE"]})
+
+
+def test_logout_revocation(api):
+    request, ids, client, tokens, connection = api
+    other_token = create_access_token(str(ids["EMPLOYEE"]), "EMPLOYEE")
+    logged_out = tokens["EMPLOYEE"]
+    with client.websocket_connect("/ws/tickets", headers=logged_out) as socket:
+        request("EMPLOYEE", "POST", "/auth/logout")
+        request("EMPLOYEE", "GET", "/auth/me", 401)
+        request("EMPLOYEE", "POST", "/tickets", 401, json={"title": "Test", "description": "Test"})
+        socket.send_text("ping")
+        with pytest.raises(WebSocketDisconnect):
+            socket.receive_json()
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws/tickets", headers=logged_out):
+            pytest.fail("Revoked token accepted")
+    assert client.get("/auth/me", headers={"Authorization": "Bearer " + other_token}).status_code == 200
+    assert connection.scalar(select(func.count()).select_from(RevokedToken)) >= 1
+
+
+def test_history_activity_and_priority_override(api):
+    request, ids, client, tokens, connection = api
+    private_text = "sensitive-ticket-text-example"
+    ticket = make_ticket(request, title=private_text, description=private_text, priority="LOW")
+    path = f"/tickets/{ticket['id']}"
+    assert request("EMPLOYEE", "GET", path + "/history")[0]["field_changed"] == "created"
+    request("SUPPORT", "GET", path + "/history", 403)
+    request("EMPLOYEE", "PATCH", path + "/priority", 403, json={"priority": "HIGH"})
+    request("SUPPORT", "PATCH", path + "/priority", 403, json={"priority": "HIGH"})
+    request("ADMIN", "PATCH", path + "/assign", json={"assignee_id": ids["SUPPORT"]})
+    history_before = connection.scalar(select(func.count()).select_from(TicketHistory))
+    activity_before = connection.scalar(select(func.count()).select_from(ActivityLog))
+    with patch.object(Session, "commit", side_effect=SQLAlchemyError("Injected failure")), \
+            patch.object(manager, "emit", wraps=manager.emit) as publisher:
+        request("ADMIN", "PATCH", path + "/priority", 503, json={"priority": "HIGH"})
+        publisher.assert_not_called()
+    assert connection.scalar(select(func.count()).select_from(TicketHistory)) == history_before
+    assert connection.scalar(select(func.count()).select_from(ActivityLog)) == activity_before
+    assert request("ADMIN", "GET", path)["priority"] == "LOW"
+    with client.websocket_connect("/ws/tickets", headers=tokens["SUPPORT"]) as socket:
+        updated = request("ADMIN", "PATCH", path + "/priority", json={"priority": "HIGH"})
+        assert updated["priority"] == "HIGH"
+        assert datetime.fromisoformat(updated["sla"]["due_at"]) == datetime.fromisoformat(ticket["created_at"]) + timedelta(hours=4)
+        assert socket.receive_json()["type"] == "ticket.priority_changed"
+    request("SUPPORT", "PATCH", path + "/status", json={"status": "IN_PROGRESS"})
+    request("SUPPORT", "PATCH", path + "/status", json={"status": "RESOLVED"})
+    request("ADMIN", "PATCH", path + "/status", json={"status": "CLOSED"})
+    request("ADMIN", "PATCH", path + "/priority", 409, json={"priority": "LOW"})
+    history = request("ADMIN", "GET", path + "/history")
+    assert any(row["field_changed"] == "priority" and row["old_value"] == "LOW" and row["new_value"] == "HIGH" and row["actor_id"] == ids["ADMIN"] for row in history)
+    assert {row["new_value"] for row in history if row["field_changed"] == "status"} >= {"IN_PROGRESS", "RESOLVED", "CLOSED"}
+    assert request("SUPPORT", "GET", path + "/history") == history
+    assert request("EMPLOYEE", "GET", path + "/history") == history
+    request(None, "GET", "/activity-logs", 401)
+    request("EMPLOYEE", "GET", "/activity-logs", 403)
+    request("SUPPORT", "GET", "/activity-logs", 403)
+    logs = request("ADMIN", "GET", f"/activity-logs?entity_type=ticket&entity_id={ticket['id']}")
+    assert logs["total"] >= 6
+    assert {row["action"] for row in logs["items"] if row["outcome"] == "SUCCESS"} >= {
+        "create_ticket", "assign_ticket", "update_ticket_priority", "update_ticket_status",
+    }
+    assert private_text not in str(logs) and private_text not in str(history)
+    assert connection.scalar(select(func.count()).select_from(TicketHistory).where(TicketHistory.ticket_id == ticket["id"])) == len(history)
+    assert len(request("ADMIN", "GET", "/activity-logs?limit=1")["items"]) == 1
 
 
 def test_auth_and_ticket_privacy(api):

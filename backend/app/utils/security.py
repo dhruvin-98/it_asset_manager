@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import pbkdf2_hmac
 from hmac import compare_digest
 from secrets import token_bytes
+from uuid import uuid4
 
 import jwt
 
@@ -48,6 +49,7 @@ def create_access_token(subject: str, role: str) -> str:
         "role": role,
         "iat": issued_at,
         "exp": issued_at + ACCESS_TOKEN_LIFETIME,
+        "jti": str(uuid4()),
     }
     return jwt.encode(
         payload, get_settings().secret_key.get_secret_value(), algorithm=JWT_ALGORITHM
@@ -61,10 +63,11 @@ def decode_access_token(token: str) -> dict:
             token,
             get_settings().secret_key.get_secret_value(),
             algorithms=[JWT_ALGORITHM],
-            options={"require": ["sub", "role", "iat", "exp"]},
+            options={"require": ["sub", "role", "iat", "exp", "jti"]},
         )
     except (jwt.InvalidTokenError, TypeError, ValueError, OverflowError) as exc:
         raise UnauthorizedError() from exc
-    if not payload["sub"] or not isinstance(payload["role"], str) or not payload["role"]:
+    if (not payload["sub"] or not isinstance(payload["role"], str) or not payload["role"]
+            or not isinstance(payload["jti"], str) or not 0 < len(payload["jti"]) <= 36):
         raise UnauthorizedError()
     return payload

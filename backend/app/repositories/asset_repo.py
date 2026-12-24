@@ -21,9 +21,9 @@ def get_by_tag(db: Session, asset_tag: str) -> AssetModel | None:
     return db.scalar(select(AssetModel).where(AssetModel.asset_tag == asset_tag))
 
 
-def list_assets(
+def list_assets(  # pylint: disable=too-many-arguments
     db: Session, *, category: AssetCategory | None = None, status: AssetStatus | None = None,
-    offset: int = 0, limit: int = 100,
+    offset: int = 0, limit: int = 100, assigned_user_id: int | None = None,
 ) -> Sequence[AssetModel]:
     """Find assets with optional category/status filters and stable pagination."""
     statement = select(AssetModel).order_by(AssetModel.id)
@@ -31,6 +31,12 @@ def list_assets(
         statement = statement.where(AssetModel.category == category)
     if status is not None:
         statement = statement.where(AssetModel.status == status)
+    if assigned_user_id is not None:
+        statement = statement.where(select(AssetAssignment.id).where(
+            AssetAssignment.asset_id == AssetModel.id,
+            AssetAssignment.user_id == assigned_user_id,
+            AssetAssignment.returned_at.is_(None),
+        ).exists())
     return db.scalars(statement.offset(offset).limit(limit)).all()
 
 

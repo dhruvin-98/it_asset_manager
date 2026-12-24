@@ -174,6 +174,7 @@ export const ticketsApi = {
   get: (id) => request(`/tickets/${id}`),
   create: (body) => request('/tickets', { method: 'POST', body }),
   updateStatus: (id, status) => request(`/tickets/${id}/status`, { method: 'PATCH', body: { status } }),
+  updatePriority: (id, priority) => request(`/tickets/${id}/priority`, { method: 'PATCH', body: { priority } }),
   assign: (id, assignee_id) => request(`/tickets/${id}/assign`, { method: 'PATCH', body: { assignee_id } }),
   comments: (id) => request(`/tickets/${id}/comments`),
   addComment: (id, body) => request(`/tickets/${id}/comments`, { method: 'POST', body }),

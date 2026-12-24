@@ -16,6 +16,7 @@ from app.schemas.asset import (
     AssetAssignRequest, AssetCreateRequest, AssetReturnRequest, AssetUpdateRequest,
 )
 from app.services.asset_oop import AssetSpec, Keyboard, Laptop, Monitor, Mouse, Printer
+from app.services.audit_service import record_activity
 from app.utils.exceptions import (
     ConflictError, DatabaseUnavailableError, NotFoundError, ValidationError,
 )
@@ -107,7 +108,9 @@ def _new_assignment(
     return assignment
 
 
-def create_asset(db: Session, request: AssetCreateRequest) -> AssetModel:
+def create_asset(
+    db: Session, request: AssetCreateRequest, actor_id: int | None = None,
+) -> AssetModel:
     """Validate and persist a new available asset, enforcing unique identity."""
     asset = AssetModel(
         asset_tag=request.asset_tag, serial_number=request.serial_number, name=request.name,
@@ -117,10 +120,13 @@ def create_asset(db: Session, request: AssetCreateRequest) -> AssetModel:
         _validate_specs(asset, request.specs)
         db.add(asset)
         db.flush()
+        record_activity(db, actor_id, "create_asset", "asset", asset.id)
     return asset
 
 
-def update_asset(db: Session, asset_id: int, request: AssetUpdateRequest) -> AssetModel:
+def update_asset(
+    db: Session, asset_id: int, request: AssetUpdateRequest, actor_id: int | None = None,
+) -> AssetModel:
     """Update allowed fields while keeping status consistent with assignment history."""
     with _transaction(db):
         asset = _locked_asset(db, asset_id)
@@ -137,6 +143,7 @@ def update_asset(db: Session, asset_id: int, request: AssetUpdateRequest) -> Ass
                 )
             asset.status = request.status
         db.flush()
+        record_activity(db, actor_id, "update_asset", "asset", asset_id)
     return asset
 
 
@@ -146,12 +153,13 @@ def assign_asset(
     """Assign an eligible unassigned asset to an active user."""
     with _transaction(db):
         asset = _locked_asset(db, asset_id)
-        if asset.status == AssetStatus.RETIRED:
-            raise ConflictError("Retired assets cannot be assigned.")
+        if asset.status in (AssetStatus.RETIRED, AssetStatus.LOST):
+            raise ConflictError("Retired or lost assets cannot be assigned.")
         if asset_repo.get_active_assignment(db, asset_id) is not None:
             raise ConflictError("Asset already has an active assignment.")
         _require_active_user(db, request.user_id)
         assignment = _new_assignment(db, asset, request, assigned_by_id)
+        record_activity(db, assigned_by_id, "assign_asset", "asset", asset_id)
     return assignment
 
 
@@ -161,8 +169,8 @@ def reassign_asset(
     """Close the current assignment and open a new one in the same transaction."""
     with _transaction(db):
         asset = _locked_asset(db, asset_id)
-        if asset.status == AssetStatus.RETIRED:
-            raise ConflictError("Retired assets cannot be reassigned.")
+        if asset.status in (AssetStatus.RETIRED, AssetStatus.LOST):
+            raise ConflictError("Retired or lost assets cannot be reassigned.")
         old_assignment = _active_assignment(db, asset_id)
         if old_assignment.user_id == request.user_id:
             raise ConflictError("Asset is already assigned to this user.")
@@ -170,10 +178,13 @@ def reassign_asset(
         old_assignment.returned_at = datetime.now(UTC)
         db.flush()  # Release the partial unique index entry before inserting its replacement.
         assignment = _new_assignment(db, asset, request, assigned_by_id)
+        record_activity(db, assigned_by_id, "reassign_asset", "asset", asset_id)
     return assignment
 
 
-def return_asset(db: Session, asset_id: int, request: AssetReturnRequest) -> AssetAssignment:
+def return_asset(
+    db: Session, asset_id: int, request: AssetReturnRequest, actor_id: int | None = None,
+) -> AssetAssignment:
     """Close the active assignment and set the requested post-return status."""
     with _transaction(db):
         asset = _locked_asset(db, asset_id)
@@ -186,4 +197,5 @@ def return_asset(db: Session, asset_id: int, request: AssetReturnRequest) -> Ass
             )
         asset.status = request.status
         db.flush()
+        record_activity(db, actor_id, "return_asset", "asset", asset_id)
     return assignment

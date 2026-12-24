@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.assets import router as assets_router
+from app.api.activity_logs import router as activity_logs_router
 from app.api.auth import router as auth_router
 from app.api.health import router as health_router
 from app.api.holidays import router as holidays_router
@@ -80,6 +81,7 @@ app.include_router(health_router)
 app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(admin_users_router)
+app.include_router(activity_logs_router)
 app.include_router(assets_router)
 app.include_router(tickets_router)
 app.include_router(holidays_router)

@@ -15,6 +15,7 @@ from app.schemas.user import (
     UserCreateRequest, UserListQuery, UserPage, UserResponse, UserRoleUpdateRequest,
     UserStatusUpdateRequest, UserUpdateRequest,
 )
+from app.services.audit_service import record_activity
 from app.utils.auth_deps import get_current_user, log_activity, require_roles
 from app.utils.exceptions import (
     AppBaseException, ConflictError, DatabaseUnavailableError, ForbiddenError, NotFoundError,
@@ -55,8 +56,9 @@ def _save_user(db: Session, user: User) -> UserResponse:
     return UserResponse.model_validate(user)
 
 
-def _change_user(
+def _change_user(  # pylint: disable=too-many-arguments
     db: Session, user_id: int, actor_id: int, changes: dict, *, require_active: bool = False,
+    action: str = "update_user",
 ) -> UserResponse:
     """Serialize administrator changes and prevent removal of the last active admin."""
     try:
@@ -81,6 +83,7 @@ def _change_user(
             raise ConflictError("At least one active administrator must remain.")
         for field, value in changes.items():
             setattr(user, field, value)
+        record_activity(db, actor_id, action, "user", user_id)
     except SQLAlchemyError as exc:
         db.rollback()
         get_logger().error("User update lookup failed.")
@@ -139,7 +142,8 @@ def update_user_role(
     user_id: UserId, request: UserRoleUpdateRequest, current_user: AdminUser, db: DbSession,
 ) -> UserResponse:
     """Update the role of an active account."""
-    return _change_user(db, user_id, current_user.id, {"role": request.role}, require_active=True)
+    return _change_user(db, user_id, current_user.id, {"role": request.role},
+                        require_active=True, action="update_user_role")
 
 
 @admin_router.patch("/{user_id}/status")
@@ -148,7 +152,8 @@ def update_user_status(
     user_id: UserId, request: UserStatusUpdateRequest, current_user: AdminUser, db: DbSession,
 ) -> UserResponse:
     """Activate or deactivate another account subject to administrator safeguards."""
-    return _change_user(db, user_id, current_user.id, {"is_active": request.is_active})
+    return _change_user(db, user_id, current_user.id, {"is_active": request.is_active},
+                        action="update_user_status")
 
 
 @router.get("/{user_id}")
@@ -166,7 +171,7 @@ def get_user(
 @router.post("", status_code=status.HTTP_201_CREATED)
 @log_activity
 def create_user(
-    request: UserCreateRequest, _current_user: AdminUser, db: DbSession
+    request: UserCreateRequest, current_user: AdminUser, db: DbSession
 ) -> UserResponse:
     """Create a user with an administrator-selected role."""
     statement = insert(User).values(
@@ -184,6 +189,7 @@ def create_user(
     if user is None:
         db.rollback()
         raise ConflictError("An account with this email already exists.")
+    record_activity(db, current_user.id, "create_user", "user", user.id)
     return _save_user(db, user)
 
 
@@ -200,4 +206,4 @@ def update_user(
 @log_activity
 def delete_user(user_id: UserId, current_user: AdminUser, db: DbSession) -> UserResponse:
     """Deactivate an account while retaining its database record."""
-    return _change_user(db, user_id, current_user.id, {"is_active": False})
+    return _change_user(db, user_id, current_user.id, {"is_active": False}, action="delete_user")

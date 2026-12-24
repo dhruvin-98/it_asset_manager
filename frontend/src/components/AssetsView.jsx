@@ -10,8 +10,8 @@ const SPEC_FIELDS = {
   PRINTER: [['print_type', 'Print type', 'text'], ['color', 'Color printing', 'boolean']],
 };
 const CATEGORIES = Object.keys(SPEC_FIELDS);
-const RETURN_STATUSES = ['AVAILABLE', 'MAINTENANCE', 'RETIRED'];
-const STATUSES = ['AVAILABLE', 'ASSIGNED', 'MAINTENANCE', 'RETIRED'];
+const RETURN_STATUSES = ['AVAILABLE', 'MAINTENANCE', 'RETIRED', 'LOST'];
+const STATUSES = ['AVAILABLE', 'ASSIGNED', 'MAINTENANCE', 'RETIRED', 'LOST'];
 const PAGE_SIZE = 20;
 const labelFor = (value) => value.replaceAll('_', ' ').toLowerCase().replace(/^./, (letter) => letter.toUpperCase());
 const dateFor = (value) => value ? new Date(value).toLocaleString() : '—';
@@ -247,8 +247,8 @@ function AssetDetails({ detail, canEdit, canManage, mode, busy, onMode, onSubmit
       {!mode && (canEdit || canManage) && (
         <div className="action-row asset-actions">
           {canEdit && <button type="button" className="secondary" disabled={busy} onClick={() => onMode('edit')}>Edit asset</button>}
-          {canManage && !active && asset.status !== 'RETIRED' && <button type="button" disabled={busy} onClick={() => onMode('assign')}>Assign</button>}
-          {canManage && active && asset.status !== 'RETIRED' && <button type="button" disabled={busy} onClick={() => onMode('reassign')}>Reassign</button>}
+          {canManage && !active && !['RETIRED', 'LOST'].includes(asset.status) && <button type="button" disabled={busy} onClick={() => onMode('assign')}>Assign</button>}
+          {canManage && active && !['RETIRED', 'LOST'].includes(asset.status) && <button type="button" disabled={busy} onClick={() => onMode('reassign')}>Reassign</button>}
           {canManage && active && <button type="button" className="secondary" disabled={busy} onClick={() => onMode('return')}>Return</button>}
         </div>
       )}

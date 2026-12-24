@@ -57,7 +57,7 @@ class Asset(ABC):
             raise ValidationError("Asset tag must be a non-empty string.")
         if not isinstance(serial_number, str) or not serial_number.strip():
             raise ValidationError("Serial number must be a non-empty string.")
-        if status not in ("AVAILABLE", "ASSIGNED", "MAINTENANCE", "RETIRED"):
+        if status not in ("AVAILABLE", "ASSIGNED", "MAINTENANCE", "RETIRED", "LOST"):
             raise ValidationError("Invalid asset status.")
         if not isinstance(specs, AssetSpec):
             raise ValidationError("Asset specifications must be an AssetSpec.")

@@ -80,6 +80,10 @@ async def _serve(websocket: WebSocket, connection: Connection, token: str) -> No
                 if message["type"] == "websocket.disconnect":
                     return
                 if message.get("text") == "ping":
+                    user_id, role, _ = await run_in_threadpool(_authenticate, token)
+                    if (user_id, role) != (connection.user_id, connection.role):
+                        await websocket.close(code=1008)
+                        return
                     await websocket.send_json({"type": "pong"})
                 incoming = asyncio.create_task(websocket.receive())
             if outgoing in done:

@@ -75,6 +75,26 @@ class TicketCommentResponse(BaseModel):
     created_at: datetime
 
 
+class TicketPriorityUpdateRequest(BaseModel):
+    """Accept an administrator's validated priority override."""
+
+    model_config = ConfigDict(extra="forbid")
+    priority: TicketPriority
+
+
+class TicketHistoryResponse(BaseModel):
+    """Expose authorized ticket field changes."""
+
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    ticket_id: int
+    actor_id: int
+    field_changed: str
+    old_value: str | None
+    new_value: str | None
+    created_at: datetime
+
+
 class _TicketFields(BaseModel):
     """Serialize the persistent fields of a ticket."""
 
