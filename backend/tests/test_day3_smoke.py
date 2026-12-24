@@ -62,7 +62,7 @@ def _create(request, role="EMPLOYEE"):
 
 
 def _create_other_employee_ticket(request, ids):
-    user = request(None, "POST", "/auth/register", 201, json={
+    user = request("ADMIN", "POST", "/users", 201, json={
         "email": "other-day3@example.test", "full_name": "Other employee",
         "password": token_urlsafe(24),
     })

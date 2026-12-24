@@ -136,7 +136,6 @@ async function downloadCsv(path, fallback, signal) {
 
 export const authApi = {
   login: (credentials) => request('/auth/login', { method: 'POST', body: credentials, auth: false }),
-  register: (details) => request('/auth/register', { method: 'POST', body: details, auth: false }),
   me: (options) => request('/auth/me', options),
   logout: (accessToken) => request('/auth/logout', { method: 'POST', accessToken }),
 };
@@ -144,7 +143,7 @@ export const authApi = {
 export const usersApi = {
   list: (query) => request('/users', { query }),
   get: (id) => request(`/users/${id}`),
-  create: (body) => request('/users', { method: 'POST', body }),
+  create: (body, options = {}) => request('/users', { ...options, method: 'POST', body }),
   update: (id, body) => request(`/users/${id}`, { method: 'PUT', body }),
   deactivate: (id) => request(`/users/${id}`, { method: 'DELETE' }),
 };

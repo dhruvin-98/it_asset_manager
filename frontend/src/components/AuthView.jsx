@@ -6,30 +6,18 @@ import { clearSocketAuthNotice, useSocketAuthNotice } from '../hooks/useTicketSo
 function authError(error) {
   if (error instanceof ApiError) {
     if (error.status === 401) return 'Invalid email or password.';
-    if (error.status === 409) return 'An account with this email already exists.';
     if (error.status === 422) return 'Check the information you entered and try again.';
   }
   return 'Unable to complete your request. Please try again.';
 }
 
 export default function AuthView() {
-  const { login, register } = useAuth();
+  const { login } = useAuth();
   const socketAuthNotice = useSocketAuthNotice();
-  const [registering, setRegistering] = useState(false);
-  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-
-  function changeMode() {
-    clearSocketAuthNotice();
-    setRegistering((value) => !value);
-    setPassword('');
-    setError('');
-    setNotice('');
-  }
 
   async function submit(event) {
     event.preventDefault();
@@ -37,17 +25,8 @@ export default function AuthView() {
     clearSocketAuthNotice();
     setBusy(true);
     setError('');
-    setNotice('');
     try {
-      const credentials = { email: email.trim(), password };
-      if (registering) {
-        await register({ ...credentials, full_name: name.trim() });
-        setRegistering(false);
-        setPassword('');
-        setNotice('Account created. Sign in with your new credentials.');
-      } else {
-        await login(credentials);
-      }
+      await login({ email: email.trim(), password });
     } catch (failure) {
       setError(authError(failure));
     } finally {
@@ -63,29 +42,20 @@ export default function AuthView() {
         <p>Submit support requests, follow their progress and manage workplace IT from one place.</p>
       </section>
       <section className="auth-form-panel" aria-labelledby="auth-heading">
-        <h2 id="auth-heading">{registering ? 'Create an account' : 'Welcome back'}</h2>
-        <p className="muted">{registering ? 'Register as an employee to submit support requests.' : 'Sign in to access your support workspace.'}</p>
+        <h2 id="auth-heading">Welcome back</h2>
+        <p className="muted">Sign in to access your support workspace.</p>
         <form className="form-stack" onSubmit={submit}>
           {socketAuthNotice && <p className="notice warning" role="alert">{socketAuthNotice}</p>}
-          {registering && (
-            <label>Full name
-              <input autoComplete="name" value={name} onChange={(event) => setName(event.target.value)} required />
-            </label>
-          )}
           <label>Email address
             <input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required />
           </label>
           <label>Password
-            <input type="password" autoComplete={registering ? 'new-password' : 'current-password'} value={password} onChange={(event) => setPassword(event.target.value)} required />
+            <input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required />
           </label>
           {error && <p className="notice error" role="alert">{error}</p>}
-          {notice && <p className="notice success" role="status">{notice}</p>}
-          <button type="submit" disabled={busy}>{busy ? 'Please wait…' : registering ? 'Create account' : 'Sign in'}</button>
+          <button type="submit" disabled={busy}>{busy ? 'Please wait…' : 'Sign in'}</button>
         </form>
-        <div className="auth-switch">
-          <span>{registering ? 'Already have an account?' : 'New to the workspace?'}</span>
-          <button type="button" className="text-button" disabled={busy} onClick={changeMode}>{registering ? 'Sign in' : 'Register'}</button>
-        </div>
+        <p className="muted">Need an account? Contact your administrator.</p>
         {import.meta.env.DEV && <p className="dev-hint">Local development: sign in using your seeded ADMIN, SUPPORT or EMPLOYEE account.</p>}
       </section>
     </main>

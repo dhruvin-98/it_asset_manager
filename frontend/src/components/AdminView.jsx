@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { adminUsersApi, ApiError, getToken, invalidateToken } from '../api/client.js';
+import { adminUsersApi, ApiError, getToken, invalidateToken, usersApi } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
 
 /** @typedef {{id: number, full_name: string, email: string, role: string, is_active: boolean}} User */
@@ -11,6 +11,7 @@ const ROLES = ['ADMIN', 'SUPPORT', 'EMPLOYEE'];
 const PAGE_SIZE = 20;
 const SEARCH_BATCH_SIZE = 100;
 const EMPTY_FILTERS = { role: '', status: '', search: '' };
+const EMPTY_USER = { full_name: '', email: '', password: '', role: 'EMPLOYEE' };
 
 function userError(error, fallback) {
   if (error instanceof ApiError) {
@@ -94,6 +95,10 @@ function AdminConsole({ actor, token }) {
   const [denied, setDenied] = useState(false);
   const [pending, setPending] = useState(/** @type {Change | null} */ (null));
   const [saving, setSaving] = useState(false);
+  const [newUser, setNewUser] = useState(EMPTY_USER);
+  const [createError, setCreateError] = useState('');
+  const [createNotice, setCreateNotice] = useState('');
+  const [creating, setCreating] = useState(false);
   const mutation = useRef(/** @type {AbortController | null} */ (null));
 
   useEffect(() => {
@@ -127,6 +132,10 @@ function AdminConsole({ actor, token }) {
     setActionError('');
     setNotice('');
     setDenied(false);
+    setNewUser(EMPTY_USER);
+    setCreateError('');
+    setCreateNotice('');
+    setCreating(false);
     return () => {
       mutation.current?.abort();
       mutation.current = null;
@@ -186,7 +195,40 @@ function AdminConsole({ actor, token }) {
     }
   }
 
-  const controlsLocked = saving || Boolean(pending);
+  async function createUser(event) {
+    event.preventDefault();
+    if (mutation.current || pending || denied) return;
+    setCreateNotice('');
+    setCreateError('');
+    if (!newUser.full_name.trim() || newUser.password.length < 8) {
+      setCreateError('Enter a full name and a password of at least 8 characters.');
+      return;
+    }
+    const controller = new AbortController();
+    mutation.current = controller;
+    setCreating(true);
+    try {
+      const created = await usersApi.create({ ...newUser, full_name: newUser.full_name.trim(), email: newUser.email.trim() },
+        { signal: controller.signal, accessToken: token });
+      if (controller.signal.aborted || getToken() !== token) return;
+      setNewUser(EMPTY_USER);
+      setCreateNotice(`${created.full_name} created as ${created.role}.`);
+      setRefresh((value) => value + 1);
+    } catch (error) {
+      if (controller.signal.aborted || getToken() !== token) return;
+      setCreateError(error instanceof ApiError && error.status === 422
+        ? 'Check the name, email, password and role.'
+        : userError(error, 'Unable to create the account. Please try again.'));
+      if (error instanceof ApiError && error.status === 403) setDenied(true);
+    } finally {
+      if (mutation.current === controller) {
+        mutation.current = null;
+        if (!controller.signal.aborted && getToken() === token) setCreating(false);
+      }
+    }
+  }
+
+  const controlsLocked = saving || creating || Boolean(pending);
   const actionsDisabled = loading || controlsLocked || Boolean(listError) || denied;
   const numberShown = page?.items.length ?? 0;
 
@@ -197,6 +239,24 @@ function AdminConsole({ actor, token }) {
         <button type="button" className="secondary" disabled={loading || controlsLocked}
           onClick={() => { setActionError(''); setNotice(''); setRefresh((value) => value + 1); }}>Refresh</button>
       </div>
+      <section className="panel ticket-panel" aria-labelledby="create-user-heading" aria-busy={creating}>
+        <h2 id="create-user-heading">Create user</h2>
+        <form className="form-stack" onSubmit={createUser}>
+          <label>Full name<input value={newUser.full_name} disabled={controlsLocked || denied} required
+            onChange={(event) => setNewUser({ ...newUser, full_name: event.target.value })} /></label>
+          <label>Email<input type="email" value={newUser.email} disabled={controlsLocked || denied} required
+            onChange={(event) => setNewUser({ ...newUser, email: event.target.value })} /></label>
+          <label>Initial password<input type="password" autoComplete="new-password" minLength={8} value={newUser.password} disabled={controlsLocked || denied} required
+            onChange={(event) => setNewUser({ ...newUser, password: event.target.value })} /></label>
+          <label>Role<select value={newUser.role} disabled={controlsLocked || denied}
+            onChange={(event) => setNewUser({ ...newUser, role: event.target.value })}>
+            {ROLES.map((role) => <option key={role}>{role}</option>)}
+          </select></label>
+          {createError && <p className="notice error" role="alert">{createError}</p>}
+          {createNotice && <p className="notice success" role="status">{createNotice}</p>}
+          <button type="submit" disabled={controlsLocked || denied}>{creating ? 'Creating…' : 'Create user'}</button>
+        </form>
+      </section>
       <section className="panel queue-panel" aria-label="User management" aria-busy={loading || saving}>
         <form className="filter-bar admin-filters" onSubmit={(event) => { event.preventDefault(); applyFilters(draft); }}>
           <label>Search<input type="search" placeholder="Name, email or ID" value={draft.search} disabled={controlsLocked}

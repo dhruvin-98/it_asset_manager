@@ -2,7 +2,9 @@
 
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, SecretStr, StrictBool, StringConstraints, model_validator,
+)
 
 from app.models import UserRole
 from app.schemas.auth import RegisterRequest, UserResponse
@@ -17,6 +19,7 @@ __all__ = [
 class UserCreateRequest(RegisterRequest):
     """Accept account details and an optional administrator-selected role."""
 
+    password: SecretStr = Field(min_length=8)
     role: UserRole = UserRole.EMPLOYEE
 
 

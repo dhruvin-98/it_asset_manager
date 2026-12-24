@@ -118,8 +118,8 @@ def test_auth_and_ticket_privacy(api):
     for role, user_id in ids.items():
         assert request(role, "GET", "/auth/me")["id"] == user_id
     credentials = {"email": "day6@example.test", "password": token_urlsafe(24)}
-    registered = request(None, "POST", "/auth/register", 201, json={
-        **credentials, "full_name": "Regression employee", "role": "ADMIN",
+    registered = request("ADMIN", "POST", "/users", 201, json={
+        **credentials, "full_name": "Regression employee", "role": "EMPLOYEE",
     })
     assert registered["role"] == "EMPLOYEE"
     request(None, "POST", "/auth/login", 401, json={**credentials, "password": token_urlsafe(24)})
@@ -361,6 +361,34 @@ def test_admin_user_management(api):
     request("ADMIN", "PATCH", f"/admin/users/{admin}/status", 409, json={"is_active": False})
     request("ADMIN", "PATCH", f"/admin/users/{admin}/role", 409, json={"role": "SUPPORT"})
     assert request("ADMIN", "GET", "/auth/me")["role"] == "ADMIN"
+
+
+def test_admin_user_provisioning(api):
+    request, _, _, _, connection = api
+    password = token_urlsafe(24)
+    payload = {"full_name": "Provisioned user", "email": "provisioned@example.test",
+               "password": password, "role": "EMPLOYEE"}
+    before = connection.scalar(select(func.count()).select_from(User))
+    for role, expected in ((None, 401), ("SUPPORT", 403), ("EMPLOYEE", 403)):
+        request(role, "POST", "/users", expected, json=payload)
+    for role in (None, "EMPLOYEE", "SUPPORT", "ADMIN"):
+        request(role, "POST", "/auth/register", 403, json=payload)
+    for invalid in ({"email": "broken"}, {"password": "short"}, {"role": "OWNER"},
+                    {"full_name": "  "}):
+        request("ADMIN", "POST", "/users", 422, json={**payload, **invalid})
+    assert connection.scalar(select(func.count()).select_from(User)) == before
+    for role in ("EMPLOYEE", "SUPPORT", "ADMIN"):
+        credentials = {"email": f"provisioned-{role.lower()}@example.test", "password": password}
+        body = {**payload, **credentials, "role": role}
+        created = request("ADMIN", "POST", "/users", 201, json=body)
+        assert created["role"] == role and created["is_active"]
+        assert "password" not in created and "password_hash" not in created
+        hashed = connection.scalar(select(User.password_hash).where(User.id == created["id"]))
+        assert hashed.startswith("pbkdf2_sha256$") and hashed != password
+        assert request(None, "POST", "/auth/login", json=credentials)["user"] == created
+        request("ADMIN", "POST", "/users", 409, json=body)
+        assert created["id"] in {user["id"] for user in request("SUPPORT", "GET", "/users")}
+    assert connection.scalar(select(func.count()).select_from(User)) == before + 3
 
 
 def test_cached_holiday_fallback(api):

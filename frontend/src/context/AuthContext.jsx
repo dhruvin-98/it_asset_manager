@@ -36,8 +36,6 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
-  const register = useCallback((details) => authApi.register(details), []);
-
   const logout = useCallback(async () => {
     ++operation.current;
     setPending(false);
@@ -55,7 +53,7 @@ export function AuthProvider({ children }) {
 
   return (
     <AuthContext.Provider value={{
-      user, token, login, register, logout, isAuthenticated: Boolean(user && token), isLoading,
+      user, token, login, logout, isAuthenticated: Boolean(user && token), isLoading,
     }}>
       {children}
     </AuthContext.Provider>
