@@ -53,6 +53,7 @@ function TicketActions({ ticket, role, onRefresh, unavailable }) {
   const canEditPriority = canClose && !['RESOLVED', 'CLOSED'].includes(ticket.status);
   const allowedStatuses = transitions.filter((option) => canClose || option !== 'CLOSED');
   const availableAssignees = users.filter((user) => user.id !== ticket.assignee_id);
+  const selectedPriority = PRIORITIES.includes(priority) && priority !== ticket.priority ? priority : '';
   const selectedStatus = allowedStatuses.includes(status) ? status : '';
   const selectedAssignee = availableAssignees.some((user) => String(user.id) === assignee) ? assignee : '';
 
@@ -133,12 +134,12 @@ function TicketActions({ ticket, role, onRefresh, unavailable }) {
         </form>
       ) : <p className="muted">Closed tickets have no further status transitions.</p>}
 
-      {canEditPriority && <form className="form-stack" style={{ marginTop: 16, gap: 10 }} onSubmit={(event) => { event.preventDefault(); save('priority', priority); }}>
-        <label>Change priority<select value={priority} disabled={Boolean(pending)} onChange={(event) => setPriority(event.target.value)}>
+      {canEditPriority && <form className="form-stack" style={{ marginTop: 16, gap: 10 }} onSubmit={(event) => { event.preventDefault(); save('priority', selectedPriority); }}>
+        <label>Change priority<select value={selectedPriority} disabled={Boolean(pending)} onChange={(event) => setPriority(event.target.value)}>
           <option value="">Select priority</option>
           {PRIORITIES.filter((option) => option !== ticket.priority).map((option) => <option key={option} value={option}>{labelFor(option)}</option>)}
         </select></label>
-        <button type="submit" disabled={Boolean(pending) || unavailable || !priority || priority === ticket.priority}>{pending === 'priority' ? 'Updating…' : 'Update priority'}</button>
+        <button type="submit" disabled={Boolean(pending) || unavailable || !selectedPriority}>{pending === 'priority' ? 'Updating…' : 'Update priority'}</button>
       </form>}
 
       <form className="form-stack" style={{ marginTop: 16, gap: 10 }} onSubmit={(event) => { event.preventDefault(); save('assign', selectedAssignee); }}>
@@ -225,6 +226,87 @@ function NewTicketForm({ onCreated, onCancel }) {
   );
 }
 
+function CommentForm({ ticketId, role, unavailable, onRefresh }) {
+  const [body, setBody] = useState('');
+  const [internal, setInternal] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const staff = ['ADMIN', 'SUPPORT'].includes(role);
+
+  async function submit(event) {
+    event.preventDefault();
+    if (saving || unavailable || !body.trim()) return;
+    setSaving(true);
+    setError('');
+    try {
+      await ticketsApi.addComment(ticketId, { body: body.trim(), is_internal: staff && internal });
+      setBody('');
+      setInternal(false);
+      onRefresh();
+    } catch (failure) {
+      setError(ticketError(failure, true));
+      if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) onRefresh();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <form className="form-stack" onSubmit={submit}>
+    <label>Add comment<textarea rows={3} required value={body} disabled={saving}
+      onChange={(event) => setBody(event.target.value)} /></label>
+    {staff && <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      <input type="checkbox" style={{ width: 'auto' }} checked={internal} disabled={saving}
+        onChange={(event) => setInternal(event.target.checked)} /> Internal comment (staff only)
+    </label>}
+    {error && <p className="notice error" role="alert">{error}</p>}
+    <button type="submit" disabled={saving || unavailable || !body.trim()}>
+      {saving ? 'Posting...' : 'Post comment'}
+    </button>
+  </form>;
+}
+
+function TicketHistory({ ticketId, detail, role }) {
+  const [offset, setOffset] = useState(0);
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setRows([]);
+    setError('');
+    ticketsApi.history(ticketId, { offset, limit: PAGE_SIZE }, { signal: controller.signal })
+      .then((result) => { if (!controller.signal.aborted) setRows(result); })
+      .catch((failure) => { if (!controller.signal.aborted) setError(ticketError(failure)); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [ticketId, offset, detail, role, retry]);
+
+  return <section aria-label="Ticket change history" aria-busy={loading}>
+    <h3 className="form-section-title">Change history</h3>
+    {loading && <p role="status" className="muted">Loading history...</p>}
+    {error && <p className="notice error" role="alert">{error} <button type="button"
+      className="text-button" onClick={() => setRetry((value) => value + 1)}>Retry</button></p>}
+    {!loading && !error && !rows.length && <p className="muted">No changes on this page.</p>}
+    {!loading && !error && rows.length > 0 && <ul className="comment-list">
+      {rows.map((row) => <li key={row.id}>
+        <strong>{labelFor(row.field_changed)}</strong>
+        <p>{row.old_value ?? 'None'} to {row.new_value ?? 'None'}</p>
+        <small className="muted">User #{row.actor_id} | {dateFor(row.created_at)}</small>
+      </li>)}
+    </ul>}
+    <div className="pagination">
+      <button type="button" className="secondary" disabled={loading || offset === 0}
+        onClick={() => setOffset((value) => value - PAGE_SIZE)}>Previous</button>
+      <span>Page {offset / PAGE_SIZE + 1}</span>
+      <button type="button" className="secondary" disabled={loading || Boolean(error) || rows.length < PAGE_SIZE}
+        onClick={() => setOffset((value) => value + PAGE_SIZE)}>Next</button>
+    </div>
+  </section>;
+}
+
 function TicketDetail({ selectedId, detail, loading, error, onClose, onRefresh, role }) {
   const heading = useRef(null);
   const ticket = detail?.ticket?.id === selectedId ? detail.ticket : null;
@@ -253,7 +335,7 @@ function TicketDetail({ selectedId, detail, loading, error, onClose, onRefresh, 
           <div><dt>Created</dt><dd>{dateFor(ticket.created_at)}</dd></div>
         </dl>
         {['SUPPORT', 'ADMIN'].includes(role) && (
-          <TicketActions key={ticket.id} ticket={ticket} role={role} onRefresh={onRefresh} unavailable={Boolean(error)} />
+          <TicketActions key={ticket.id} ticket={ticket} role={role} onRefresh={onRefresh} unavailable={loading || Boolean(error)} />
         )}
         <div className="comments-heading"><h3>Comments</h3><span className="muted">{comments.length}</span></div>
         {comments.length === 0 ? <p className="muted">No comments yet.</p> : (
@@ -267,6 +349,9 @@ function TicketDetail({ selectedId, detail, loading, error, onClose, onRefresh, 
             ))}
           </ul>
         )}
+        <CommentForm key={ticket.id + ':' + role} ticketId={ticket.id} role={role}
+          unavailable={loading || Boolean(error)} onRefresh={onRefresh} />
+        <TicketHistory key={ticket.id + ':' + role} ticketId={ticket.id} detail={detail} role={role} />
       </>}
     </section>
   );

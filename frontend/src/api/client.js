@@ -176,6 +176,7 @@ export const ticketsApi = {
   updateStatus: (id, status) => request(`/tickets/${id}/status`, { method: 'PATCH', body: { status } }),
   updatePriority: (id, priority) => request(`/tickets/${id}/priority`, { method: 'PATCH', body: { priority } }),
   assign: (id, assignee_id) => request(`/tickets/${id}/assign`, { method: 'PATCH', body: { assignee_id } }),
+  history: (id, query, options = {}) => request(`/tickets/${id}/history`, { ...options, query }),
   comments: (id) => request(`/tickets/${id}/comments`),
   addComment: (id, body) => request(`/tickets/${id}/comments`, { method: 'POST', body }),
 };
@@ -188,4 +189,8 @@ export const reportsApi = {
   summary: (options) => request('/reports/summary', options),
   exportTickets: (signal) => downloadCsv('/reports/tickets.csv', 'tickets.csv', signal),
   exportAssets: (signal) => downloadCsv('/reports/assets.csv', 'assets.csv', signal),
+};
+
+export const activityLogsApi = {
+  list: (query, options = {}) => request('/activity-logs', { ...options, query }),
 };

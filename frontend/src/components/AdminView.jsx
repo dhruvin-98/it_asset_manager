@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { adminUsersApi, ApiError, getToken, invalidateToken, usersApi } from '../api/client.js';
+import { activityLogsApi, adminUsersApi, ApiError, getToken, invalidateToken, usersApi } from '../api/client.js';
 import { useAuth } from '../context/AuthContext.jsx';
 
 /** @typedef {{id: number, full_name: string, email: string, role: string, is_active: boolean}} User */
@@ -326,10 +326,109 @@ function AdminConsole({ actor, token }) {
   );
 }
 
+/** @typedef {{id: number, actor_id: number | null, action: string, entity_type: string,
+ * entity_id: number | null, outcome: string, details: object, created_at: string}} ActivityLog */
+/** @typedef {{items: ActivityLog[], total: number, offset: number, limit: number}} ActivityPage */
+
+function ActivityLogs({ token }) {
+  const [draft, setDraft] = useState({ action: '', entity_type: '', outcome: '' });
+  const [filters, setFilters] = useState(draft);
+  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState(/** @type {ActivityPage | null} */ (null));
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError('');
+    setPage(null);
+    activityLogsApi.list({
+      action: filters.action.trim() || undefined,
+      entity_type: filters.entity_type.trim() || undefined,
+      outcome: filters.outcome || undefined,
+      offset, limit: PAGE_SIZE,
+    }, { signal: controller.signal, accessToken: token })
+      .then((result) => {
+        if (!controller.signal.aborted && getToken() === token) setPage(result);
+      })
+      .catch((failure) => {
+        if (!controller.signal.aborted && getToken() === token) {
+          setError(userError(failure, 'Unable to load activity logs. Please try again.'));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && getToken() === token) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [filters, offset, refresh, token]);
+
+  return <section className="panel queue-panel" aria-label="Activity logs" aria-busy={loading}>
+    <div className="queue-heading">
+      <div><h1>Activity Logs</h1><p className="muted">Read-only audit events, newest first.</p></div>
+      <button type="button" className="secondary" disabled={loading}
+        onClick={() => setRefresh((value) => value + 1)}>Refresh</button>
+    </div>
+    <form className="filter-bar admin-filters" onSubmit={(event) => {
+      event.preventDefault(); setOffset(0); setFilters({ ...draft });
+    }}>
+      <label>Action<input value={draft.action} maxLength={80} placeholder="Exact action"
+        onChange={(event) => setDraft({ ...draft, action: event.target.value })} /></label>
+      <label>Entity type<input value={draft.entity_type} maxLength={40} placeholder="e.g. ticket"
+        onChange={(event) => setDraft({ ...draft, entity_type: event.target.value })} /></label>
+      <label>Outcome<select value={draft.outcome} onChange={(event) => setDraft({ ...draft, outcome: event.target.value })}>
+        <option value="">All outcomes</option><option>SUCCESS</option><option>FAILURE</option>
+      </select></label>
+      <div className="action-row">
+        <button type="submit">Apply filters</button>
+        <button type="button" className="secondary" onClick={() => {
+          const empty = { action: '', entity_type: '', outcome: '' };
+          setDraft(empty); setFilters(empty); setOffset(0);
+        }}>Clear</button>
+      </div>
+    </form>
+    {loading && <p className="muted" role="status">Loading activity logs...</p>}
+    {error && <p className="notice error" role="alert">{error}</p>}
+    {!loading && !error && page && page.items.length === 0 && <div className="queue-empty">
+      <h3>No activity logs found</h3><p className="muted">Try clearing or changing the filters.</p>
+    </div>}
+    {!loading && !error && page && page.items.length > 0 && <div className="table-scroll">
+      <table className="ticket-table">
+        <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Entity</th><th>Outcome</th><th>Details</th></tr></thead>
+        <tbody>{page.items.map((row) => <tr key={row.id}>
+          <td>{new Date(row.created_at).toLocaleString()}</td>
+          <td>{row.actor_id === null ? 'Unknown' : `#${row.actor_id}`}</td>
+          <td>{row.action}</td>
+          <td>{row.entity_type}{row.entity_id != null && ` #${row.entity_id}`}</td>
+          <td>{row.outcome}</td>
+          <td style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{JSON.stringify(row.details)}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>}
+    <div className="pagination">
+      <button type="button" className="secondary" disabled={loading || offset === 0}
+        onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}>Previous</button>
+      <span>{page ? `Page ${offset / PAGE_SIZE + 1} | ${page.total} events` : `Page ${offset / PAGE_SIZE + 1}`}</span>
+      <button type="button" className="secondary" disabled={loading || !page || offset + PAGE_SIZE >= page.total}
+        onClick={() => setOffset((value) => value + PAGE_SIZE)}>Next</button>
+    </div>
+  </section>;
+}
+
 export default function AdminView() {
   const { user, token } = useAuth();
+  const [tab, setTab] = useState('users');
   if (user?.role !== 'ADMIN') {
     return <section className="panel empty-panel"><h1>Admin access restricted</h1><p className="muted">User management is available to administrators only.</p></section>;
   }
-  return <AdminConsole actor={user} token={token} />;
+  return <>
+    <nav className="action-row" aria-label="Administration sections" style={{ marginBottom: 16 }}>
+      <button type="button" className={tab === 'users' ? '' : 'secondary'} aria-pressed={tab === 'users'}
+        onClick={() => setTab('users')}>User management</button>
+      <button type="button" className={tab === 'logs' ? '' : 'secondary'} aria-pressed={tab === 'logs'}
+        onClick={() => setTab('logs')}>Activity Logs</button>
+    </nav>
+    {tab === 'users' ? <AdminConsole actor={user} token={token} /> : <ActivityLogs key={token} token={token} />}
+  </>;
 }
