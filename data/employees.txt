@@ -1,0 +1,4 @@
+employee_id,name,department
+EMP-001,Sample Employee,Operations
+EMP-002,Sample Technician,IT
+EMP-001,Sample Employee,Operations

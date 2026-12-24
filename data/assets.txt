@@ -1,0 +1,4 @@
+asset_id,name,category
+AST-001,Sample Laptop,LAPTOP
+AST-002,Sample Monitor,MONITOR
+AST-001,Sample Laptop,LAPTOP

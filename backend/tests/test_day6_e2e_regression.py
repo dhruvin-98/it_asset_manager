@@ -4,7 +4,7 @@ import csv
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from secrets import token_urlsafe
-from types import SimpleNamespace
+from types import GeneratorType, SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -23,7 +23,7 @@ from app.models import (
     ActivityLog, AssetAssignment, AssetModel, RevokedToken, Ticket, TicketComment, TicketHistory,
     User, UserRole,
 )
-from app.services import holiday_client
+from app.services import holiday_client, report_service
 from app.services.ws_manager import OperationalEvent, manager
 from app.utils.security import create_access_token, hash_password
 
@@ -502,6 +502,31 @@ def test_reports_and_csv_formula_escaping(api):
             assert len(rows) == len(prefixes)
             for field in fields:
                 assert [row[field] for row in rows] == ["'" + prefix + "SUM(1,2)" for prefix in prefixes]
+
+    with Session(bind=connection) as db:
+        for export, fields in ((report_service.export_tickets_csv, ("title", "description")),
+                               (report_service.export_assets_csv, ("name",))):
+            chunks = export(db)
+            assert isinstance(chunks, GeneratorType)
+            header = next(chunks)
+            assert all(field in header for field in fields)
+            assert next(chunks).startswith(str(ticket_ids[0] if "title" in fields else asset_ids[0]))
+            chunks.close()
+
+
+def test_report_average_resolution_hours(api):
+    request, ids, _, _, connection = api
+    assert request("ADMIN", "GET", "/reports/summary")["tickets"]["avg_resolution_hours"] == 0.0
+    created = datetime.now(UTC) - timedelta(hours=12)
+    for status, hours, assignee in (("RESOLVED", 2, ids["SUPPORT"]),
+                                    ("CLOSED", 6, None), ("OPEN", None, ids["SUPPORT"])):
+        ticket = make_ticket(request)
+        connection.execute(update(Ticket).where(Ticket.id == ticket["id"]).values(
+            status=status, assignee_id=assignee, created_at=created,
+            resolved_at=created + timedelta(hours=hours) if hours is not None else None,
+        ))
+    assert request("ADMIN", "GET", "/reports/summary")["tickets"]["avg_resolution_hours"] == 4.0
+    assert request("SUPPORT", "GET", "/reports/summary")["tickets"]["avg_resolution_hours"] == 2.0
 
 
 def test_admin_user_management(api):

@@ -2,7 +2,8 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database.connection import get_db
@@ -26,21 +27,25 @@ def get_summary(db: Annotated[Session, Depends(get_db)], current_user: StaffUser
     return report_service.get_summary(db, assignee_id=assignee_id)
 
 
-@router.get("/tickets.csv", response_class=Response)
-def export_tickets(db: Annotated[Session, Depends(get_db)], current_user: StaffUser) -> Response:
+@router.get("/tickets.csv", response_class=StreamingResponse)
+def export_tickets(
+    db: Annotated[Session, Depends(get_db)], current_user: StaffUser,
+) -> StreamingResponse:
     """Download authorized tickets as a CSV attachment."""
     assignee_id = current_user.id if current_user.role == UserRole.SUPPORT else None
-    return Response(
+    return StreamingResponse(
         content=report_service.export_tickets_csv(db, assignee_id=assignee_id),
         media_type="text/csv",
         headers={"Content-Disposition": 'attachment; filename="tickets.csv"'},
     )
 
 
-@router.get("/assets.csv", response_class=Response)
-def export_assets(db: Annotated[Session, Depends(get_db)], _current_user: StaffUser) -> Response:
+@router.get("/assets.csv", response_class=StreamingResponse)
+def export_assets(
+    db: Annotated[Session, Depends(get_db)], _current_user: StaffUser,
+) -> StreamingResponse:
     """Download all assets as a CSV attachment."""
-    return Response(
+    return StreamingResponse(
         content=report_service.export_assets_csv(db),
         media_type="text/csv",
         headers={"Content-Disposition": 'attachment; filename="assets.csv"'},

@@ -1,0 +1,8 @@
+[MAIN]
+py-version=3.12
+
+[FORMAT]
+max-line-length=100
+
+[MESSAGES CONTROL]
+# Keep the standard checks enabled; existing framework/model exceptions are inline.

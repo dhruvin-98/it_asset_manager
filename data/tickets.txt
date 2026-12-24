@@ -1,0 +1,4 @@
+ticket_id,title,status
+TKT-001,Sample network issue,OPEN
+TKT-002,Sample display issue,RESOLVED
+TKT-001,Sample network issue,OPEN
