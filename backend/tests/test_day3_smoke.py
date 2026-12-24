@@ -85,9 +85,9 @@ def test_creation_and_ownership(api):
     visible = request("EMPLOYEE", "GET", "/tickets")
     assert own["id"] in {row["id"] for row in visible}
     assert all(row["requester_id"] == ids["EMPLOYEE"] for row in visible)
-    for role in ("SUPPORT", "ADMIN"):
-        listed = request(role, "GET", "/tickets")
-        assert {own["id"], other["id"]} <= {row["id"] for row in listed}
+    listed = request("ADMIN", "GET", "/tickets")
+    assert {own["id"], other["id"]} <= {row["id"] for row in listed}
+    assert not {own["id"], other["id"]} & {row["id"] for row in request("SUPPORT", "GET", "/tickets")}
     request("EMPLOYEE", "GET", f"/tickets/{other['id']}", 403)
     path = f"/tickets/{own['id']}"
     request("EMPLOYEE", "PATCH", path + "/status", 403, json={"status": "IN_PROGRESS"})
@@ -96,8 +96,9 @@ def test_creation_and_ownership(api):
 
 def test_resolution_and_closure(api):
     """Only an administrator can close a resolved ticket, preserving its SLA."""
-    request, _ = api
+    request, ids = api
     path = f"/tickets/{_create(request)['id']}"
+    request("ADMIN", "PATCH", path + "/assign", json={"assignee_id": ids["SUPPORT"]})
     status_path = path + "/status"
     started = request("SUPPORT", "PATCH", status_path, json={"status": "IN_PROGRESS"})
     assert started["status"] == "IN_PROGRESS"
@@ -115,7 +116,9 @@ def test_resolution_and_closure(api):
 def test_comment_visibility(api):
     """Keep internal messages private and reject cross-requester comment access."""
     request, ids = api
-    path = f"/tickets/{_create(request)['id']}/comments"
+    ticket_path = f"/tickets/{_create(request)['id']}"
+    request("ADMIN", "PATCH", ticket_path + "/assign", json={"assignee_id": ids["SUPPORT"]})
+    path = ticket_path + "/comments"
     public = request("EMPLOYEE", "POST", path, 201, json={"body": "Follow-up"})
     note = {"body": "Staff only", "is_internal": True}
     request("EMPLOYEE", "POST", path, 403, json=note)

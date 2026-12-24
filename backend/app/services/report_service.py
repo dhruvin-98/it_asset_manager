@@ -19,10 +19,13 @@ from app.utils.exceptions import DatabaseUnavailableError
 from app.utils.logger import get_logger
 
 
-def _tickets(db: Session) -> list[Ticket]:
+def _tickets(db: Session, assignee_id: int | None) -> list[Ticket]:
     """Read tickets in stable export order."""
     try:
-        return list(db.scalars(select(Ticket).order_by(Ticket.id)))
+        statement = select(Ticket).order_by(Ticket.id)
+        if assignee_id is not None:
+            statement = statement.where(Ticket.assignee_id == assignee_id)
+        return list(db.scalars(statement))
     except SQLAlchemyError as exc:
         get_logger().error("Ticket report lookup failed.")
         raise DatabaseUnavailableError() from exc
@@ -44,9 +47,9 @@ def _sla_status(ticket: Ticket, now: datetime) -> SLAStatus:
     ).sla_status
 
 
-def get_summary(db: Session) -> dict:
+def get_summary(db: Session, *, assignee_id: int | None = None) -> dict:
     """Return totals and counts for every supported ticket and asset classification."""
-    tickets = _tickets(db)
+    tickets = _tickets(db, assignee_id)
     assets = _assets(db)
     now = datetime.now(UTC)
     ticket_counts = {
@@ -87,9 +90,9 @@ def _safe_cell(value: object) -> str:
     return cell
 
 
-def export_tickets_csv(db: Session) -> str:
+def export_tickets_csv(db: Session, *, assignee_id: int | None = None) -> str:
     """Serialize ticket records with their current SLA outcomes."""
-    tickets = _tickets(db)
+    tickets = _tickets(db, assignee_id)
     now = datetime.now(UTC)
     output = StringIO(newline="")
     writer = csv.writer(output)

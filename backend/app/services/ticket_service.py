@@ -62,8 +62,13 @@ def _require_staff(actor: User) -> None:
 
 
 def _require_access(ticket: Ticket, actor: User) -> None:
-    """Allow staff or the employee who requested the ticket."""
-    if not actor.is_active or (actor.role not in STAFF_ROLES and ticket.requester_id != actor.id):
+    """Allow administrators, the assigned support agent, or the requester."""
+    allowed = (
+        actor.role == UserRole.ADMIN
+        or (actor.role == UserRole.SUPPORT and ticket.assignee_id == actor.id)
+        or (actor.role == UserRole.EMPLOYEE and ticket.requester_id == actor.id)
+    )
+    if not actor.is_active or not allowed:
         raise ForbiddenError("You do not have access to this ticket.")
 
 
@@ -120,13 +125,17 @@ def list_tickets(  # pylint: disable=too-many-arguments
     requester_id: int | None = None, assignee_id: int | None = None,
     limit: int = 50, offset: int = 0,
 ) -> list[TicketRead]:
-    """Return a filtered page with SLA summaries and employee ownership enforced."""
+    """Return a filtered page with SLA summaries and role-specific ownership enforced."""
     if not actor.is_active:
         raise ForbiddenError("Inactive users cannot access tickets.")
     if actor.role == UserRole.EMPLOYEE:
         if requester_id is not None and requester_id != actor.id:
             raise ForbiddenError("Employees may only view their own tickets.")
         requester_id = actor.id
+    if actor.role == UserRole.SUPPORT:
+        if assignee_id is not None and assignee_id != actor.id:
+            raise ForbiddenError("Support agents may only view their assigned tickets.")
+        assignee_id = actor.id
     if limit < 1 or offset < 0:
         raise ValidationError("Ticket pagination requires a positive limit and nonnegative offset.")
     try:
@@ -188,6 +197,7 @@ def create_ticket(  # pylint: disable=too-many-arguments
         db.flush()
         event = OperationalEvent(
             "ticket.created", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
+            assignee_id=ticket.assignee_id,
             data={"status": ticket.status.value},
         )
     emit_after_commit(event)
@@ -199,6 +209,7 @@ def transition_status(db: Session, ticket_id: int, new_status: TicketStatus, act
     with _transaction(db):
         _require_staff(actor)
         ticket = _require_ticket(db, ticket_id, for_update=True)
+        _require_access(ticket, actor)
         if new_status not in STATUS_TRANSITIONS[ticket.status]:
             raise ValidationError("Invalid ticket status transition.")
         if new_status == TicketStatus.CLOSED and actor.role != UserRole.ADMIN:
@@ -219,6 +230,7 @@ def transition_status(db: Session, ticket_id: int, new_status: TicketStatus, act
         db.flush()
         event = OperationalEvent(
             "ticket.status_changed", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
+            assignee_id=ticket.assignee_id,
             data={"status": ticket.status.value},
         )
     emit_after_commit(event)
@@ -230,12 +242,15 @@ def assign_ticket(db: Session, ticket_id: int, assignee_id: int, actor: User) ->
     with _transaction(db):
         _require_staff(actor)
         ticket = _require_ticket(db, ticket_id, for_update=True)
+        _require_access(ticket, actor)
         _require_assignee(db, assignee_id)
+        previous_assignee_id = ticket.assignee_id
         ticket.assignee_id = assignee_id
         ticket.updated_at = datetime.now(UTC)
         db.flush()
         event = OperationalEvent(
             "ticket.assigned", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
+            assignee_id=ticket.assignee_id, previous_assignee_id=previous_assignee_id,
             data={"assignee_id": ticket.assignee_id},
         )
     emit_after_commit(event)
@@ -256,6 +271,7 @@ def add_ticket_comment(
         comment = ticket_repo.add_comment(db, ticket_id, actor.id, body, is_internal)
         event = OperationalEvent(
             "ticket.comment_added", ticket_id=ticket.id, recipient_user_id=ticket.requester_id,
+            assignee_id=ticket.assignee_id,
             is_internal=comment.is_internal, data={"comment_id": comment.id},
         )
     emit_after_commit(event)

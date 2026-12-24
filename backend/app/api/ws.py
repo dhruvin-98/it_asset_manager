@@ -8,12 +8,16 @@ from anyio import CancelScope
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.database.connection import get_db
 from app.models import UserRole
-from app.services.ws_manager import Connection, manager
+from app.repositories import ticket_repo
+from app.services.ws_manager import Connection, OperationalEvent, manager
 from app.utils.auth_deps import get_current_user
-from app.utils.exceptions import AppBaseException, UnauthorizedError, ValidationError
+from app.utils.exceptions import (
+    AppBaseException, DatabaseUnavailableError, UnauthorizedError, ValidationError,
+)
 from app.utils.security import decode_access_token
 
 
@@ -51,6 +55,19 @@ def _authenticate(token: str) -> tuple[int, UserRole, float]:
         return user.id, user.role, expires_at
 
 
+def _support_message(connection: Connection, event: OperationalEvent) -> dict:
+    """Recheck assignment at delivery; notify former assignees without ticket data."""
+    try:
+        with closing(get_db()) as sessions:
+            ticket = ticket_repo.get_by_id(next(sessions), event.ticket_id)
+            if (ticket is not None and ticket.assignee_id == connection.user_id
+                    and event.assignee_id == connection.user_id):
+                return event.message()
+    except SQLAlchemyError as exc:
+        raise DatabaseUnavailableError() from exc
+    return OperationalEvent("tickets.scope_changed").message()
+
+
 async def _serve(websocket: WebSocket, connection: Connection, token: str) -> None:
     """Serialize keepalive replies and events while detecting disconnects."""
     incoming = asyncio.create_task(websocket.receive())
@@ -75,7 +92,10 @@ async def _serve(websocket: WebSocket, connection: Connection, token: str) -> No
                 if (user_id, role) != (connection.user_id, connection.role):
                     await websocket.close(code=1008)
                     return
-                await websocket.send_json(event.message())
+                message = (await run_in_threadpool(_support_message, connection, event)
+                           if role == UserRole.SUPPORT and event.ticket_id is not None
+                           else event.message())
+                await websocket.send_json(message)
                 outgoing = asyncio.create_task(connection.events.get())
     finally:
         incoming.cancel()

@@ -4,6 +4,7 @@ import csv
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from secrets import token_urlsafe
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -20,7 +21,7 @@ from app.database.seed import STARTER_ACCOUNTS
 from app.main import app
 from app.models import AssetAssignment, AssetModel, Ticket, TicketComment, User, UserRole
 from app.services import holiday_client
-from app.services.ws_manager import manager
+from app.services.ws_manager import OperationalEvent, manager
 from app.utils.security import hash_password
 
 
@@ -134,10 +135,10 @@ def test_auth_and_ticket_privacy(api):
     visible = request("EMPLOYEE", "GET", "/tickets")
     assert own["id"] in {ticket["id"] for ticket in visible}
     assert all(ticket["requester_id"] == ids["EMPLOYEE"] for ticket in visible)
-    for role in ("SUPPORT", "ADMIN"):
-        assert {ticket["id"] for ticket in request(role, "GET", "/tickets")} >= {
-            own["id"], other["id"],
-        }
+    assert {ticket["id"] for ticket in request("ADMIN", "GET", "/tickets")} >= {
+        own["id"], other["id"],
+    }
+    request("ADMIN", "PATCH", path + "/assign", json={"assignee_id": ids["SUPPORT"]})
     request("EMPLOYEE", "GET", f"/tickets/{other['id']}", 403)
     request("EMPLOYEE", "PATCH", path + "/assign", 403, json={"assignee_id": ids["SUPPORT"]})
     request("EMPLOYEE", "PATCH", path + "/status", 403, json={"status": "IN_PROGRESS"})
@@ -155,6 +156,78 @@ def test_auth_and_ticket_privacy(api):
     assert closed["status"] == "CLOSED" and closed["closed_at"]
     assert closed["resolved_at"] == resolved["resolved_at"]
     assert closed["sla"] == resolved["sla"]
+
+
+def test_support_assigned_only(api):
+    request, ids, client, tokens, _ = api
+    second_support = {"email": "support-b@example.test", "password": token_urlsafe(24)}
+    second = request("ADMIN", "POST", "/users", 201, json={
+        **second_support, "full_name": "Support B", "role": "SUPPORT",
+    })
+    login = request(None, "POST", "/auth/login", json=second_support)
+    tokens["SUPPORT_B"] = {"Authorization": "Bearer " + login["access_token"]}
+    other_employee = {"email": "employee-b@example.test", "password": token_urlsafe(24)}
+    request("ADMIN", "POST", "/users", 201, json={
+        **other_employee, "full_name": "Employee B", "role": "EMPLOYEE",
+    })
+    login = request(None, "POST", "/auth/login", json=other_employee)
+    tokens["EMPLOYEE_B"] = {"Authorization": "Bearer " + login["access_token"]}
+
+    a_id, b_id = ids["SUPPORT"], second["id"]
+    with client.websocket_connect("/ws/tickets", headers=tokens["SUPPORT"]) as socket:
+        unassigned = make_ticket(request)
+        b_ticket = make_ticket(request, "EMPLOYEE_B")
+        a_ticket = make_ticket(request)
+        a_path, b_path = f"/tickets/{a_ticket['id']}", f"/tickets/{b_ticket['id']}"
+        pending_path = f"/tickets/{unassigned['id']}"
+        assert not request("SUPPORT_B", "GET", "/tickets")
+        request("ADMIN", "PATCH", b_path + "/assign", json={"assignee_id": b_id})
+        request("ADMIN", "PATCH", a_path + "/assign", json={"assignee_id": a_id})
+        # No unassigned creation or B assignment event may precede A's assignment.
+        assert socket.receive_json() == {
+            "type": "ticket.assigned", "ticket_id": a_ticket["id"], "asset_id": None,
+            "is_internal": False, "data": {"assignee_id": a_id},
+        }
+        all_ids = {unassigned["id"], a_ticket["id"], b_ticket["id"]}
+        assert all_ids <= {row["id"] for row in request("ADMIN", "GET", "/tickets")}
+        for role, assigned_id, ticket in (("SUPPORT", a_id, a_ticket), ("SUPPORT_B", b_id, b_ticket)):
+            rows = request(role, "GET", "/tickets")
+            assert {row["id"] for row in rows} & all_ids == {ticket["id"]}
+            assert all(row["assignee_id"] == assigned_id for row in rows)
+            filtered = request(role, "GET", f"/tickets?assignee_id={assigned_id}&status=OPEN")
+            assert {row["id"] for row in filtered} == {row["id"] for row in rows if row["status"] == "OPEN"}
+            csv_rows = list(csv.DictReader(StringIO(request(role, "GET", "/reports/tickets.csv").text)))
+            assert {int(row["id"]) for row in csv_rows} & all_ids == {ticket["id"]}
+            assert request(role, "GET", "/reports/summary")["tickets"]["total"] == len(rows)
+        employee_ids = {row["id"] for row in request("EMPLOYEE", "GET", "/tickets")}
+        assert employee_ids & all_ids == {unassigned["id"], a_ticket["id"]}
+        request("SUPPORT", "GET", f"/tickets?assignee_id={b_id}", 403)
+        for role, forbidden_paths in (("SUPPORT", (b_path, pending_path)), ("SUPPORT_B", (a_path, pending_path))):
+            for target in forbidden_paths:
+                request(role, "GET", target, 403)
+                request(role, "GET", target + "/comments", 403)
+                request(role, "PATCH", target + "/status", 403, json={"status": "IN_PROGRESS"})
+                request(role, "PATCH", target + "/assign", 403, json={"assignee_id": a_id})
+                request(role, "POST", target + "/comments", 403, json={"body": "Unauthorized"})
+        request("SUPPORT", "POST", a_path + "/comments", 201, json={"body": "Private", "is_internal": True})
+        assert socket.receive_json()["type"] == "ticket.comment_added"
+        assert not request("EMPLOYEE", "GET", a_path + "/comments")
+        request("SUPPORT", "PATCH", a_path + "/assign", json={"assignee_id": b_id})
+        safe_refresh = {"type": "tickets.scope_changed", "ticket_id": None, "asset_id": None,
+                        "is_internal": False, "data": {}}
+        assert socket.receive_json() == safe_refresh
+        request("SUPPORT", "GET", a_path, 403)
+        # Previously queued ticket events must also lose their payload at delivery.
+        stale_event = OperationalEvent("ticket.status_changed", ticket_id=a_ticket["id"], assignee_id=a_id)
+        assert ws._support_message(SimpleNamespace(user_id=a_id), stale_event) == safe_refresh
+        request("SUPPORT_B", "PATCH", b_path + "/status", json={"status": "IN_PROGRESS"})
+        request("ADMIN", "PATCH", pending_path + "/assign", json={"assignee_id": a_id})
+        assert socket.receive_json()["ticket_id"] == unassigned["id"]
+
+    with client.websocket_connect("/ws/tickets", headers=tokens["SUPPORT_B"]) as socket:
+        request("SUPPORT", "PATCH", pending_path + "/status", json={"status": "IN_PROGRESS"})
+        request("SUPPORT_B", "PATCH", a_path + "/status", json={"status": "IN_PROGRESS"})
+        assert socket.receive_json()["ticket_id"] == a_ticket["id"]
 
 
 def test_asset_lifecycle_and_rollback(api):
@@ -200,7 +273,7 @@ def test_asset_lifecycle_and_rollback(api):
 
 
 def test_classification_and_sla(api):
-    request, _, _, _, connection = api
+    request, ids, _, _, connection = api
     first = make_ticket(request)
     second = make_ticket(request)
     for ticket in (first, second):
@@ -212,6 +285,7 @@ def test_classification_and_sla(api):
         assert created.utcoffset() == timedelta(0)
         assert ticket["sla"]["sla_status"] == "ON_TRACK"
     path = f"/tickets/{first['id']}"
+    request("ADMIN", "PATCH", path + "/assign", json={"assignee_id": ids["SUPPORT"]})
     for age, expected in ((105, "AT_RISK"), (125, "BREACHED")):
         connection.execute(update(Ticket).where(Ticket.id == first["id"]).values(
             created_at=datetime.now(UTC) - timedelta(minutes=age),
@@ -264,7 +338,8 @@ def test_websocket_commit_order_and_rollback(api):
                 ("POST", path + "/comments", {"body": "Public update"}, "ticket.comment_added"),
             ]
             for method, target, body, event_type in actions:
-                request("SUPPORT", method, target, 201 if method == "POST" else 200, json=body)
+                role = "ADMIN" if target.endswith("/assign") else "SUPPORT"
+                request(role, method, target, 201 if method == "POST" else 200, json=body)
                 assert timeline[-2:] == ["commit", event_type]
                 message = socket.receive_json()
                 assert message["type"] == event_type and message["ticket_id"] == ticket["id"]
@@ -290,13 +365,14 @@ def test_websocket_commit_order_and_rollback(api):
 
 
 def test_reports_and_csv_formula_escaping(api):
-    request, _, _, _, connection = api
-    initial = request("ADMIN", "GET", "/reports/summary")
+    request, ids, _, _, connection = api
+    initial = {role: request(role, "GET", "/reports/summary") for role in ("ADMIN", "SUPPORT")}
     ticket_ids, asset_ids = [], []
     prefixes = ("=", "+", "-", "@", "\t", "\r")
     for prefix_index, prefix in enumerate(prefixes):
         value = prefix + "SUM(1,2)"
         ticket = make_ticket(request, title=value, description=value)
+        request("ADMIN", "PATCH", f"/tickets/{ticket['id']}/assign", json={"assignee_id": ids["SUPPORT"]})
         asset = request("ADMIN", "POST", "/assets", 201, json=asset_payload(
             str(prefix_index), name=value,
         ))
@@ -315,11 +391,11 @@ def test_reports_and_csv_formula_escaping(api):
         request("EMPLOYEE", "GET", "/reports/" + suffix, 403)
     for role in ("ADMIN", "SUPPORT"):
         summary = request(role, "GET", "/reports/summary")
-        assert summary["tickets"]["total"] == initial["tickets"]["total"] + len(prefixes)
-        assert summary["assets"]["total"] == initial["assets"]["total"] + len(prefixes)
-        assert summary["tickets"]["by_status"]["OPEN"] == initial["tickets"]["by_status"]["OPEN"] + len(prefixes)
-        assert summary["tickets"]["by_sla_status"]["ON_TRACK"] == initial["tickets"]["by_sla_status"]["ON_TRACK"] + len(prefixes)
-        assert summary["assets"]["by_status"]["AVAILABLE"] == initial["assets"]["by_status"]["AVAILABLE"] + len(prefixes)
+        assert summary["tickets"]["total"] == initial[role]["tickets"]["total"] + len(prefixes)
+        assert summary["assets"]["total"] == initial[role]["assets"]["total"] + len(prefixes)
+        assert summary["tickets"]["by_status"]["OPEN"] == initial[role]["tickets"]["by_status"]["OPEN"] + len(prefixes)
+        assert summary["tickets"]["by_sla_status"]["ON_TRACK"] == initial[role]["tickets"]["by_sla_status"]["ON_TRACK"] + len(prefixes)
+        assert summary["assets"]["by_status"]["AVAILABLE"] == initial[role]["assets"]["by_status"]["AVAILABLE"] + len(prefixes)
         for filename, fields in (("tickets.csv", ("title", "description")),
                                  ("assets.csv", ("name",))):
             response = request(role, "GET", "/reports/" + filename)

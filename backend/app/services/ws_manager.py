@@ -8,13 +8,16 @@ from app.models import UserRole
 
 
 @dataclass(frozen=True)
-class OperationalEvent:
+# Routing IDs are intentionally separate from the public event envelope.
+class OperationalEvent:  # pylint: disable=too-many-instance-attributes
     """An event with server-supplied recipient and visibility metadata."""
 
     type: str
     ticket_id: int | None = None
     asset_id: int | None = None
     recipient_user_id: int | None = None
+    assignee_id: int | None = None
+    previous_assignee_id: int | None = None
     is_internal: bool = False
     data: dict = field(default_factory=dict)
 
@@ -44,8 +47,12 @@ class Connection:
         if self.ticket_ids and event.ticket_id is not None:
             if event.ticket_id not in self.ticket_ids:
                 return False
-        if self.role in (UserRole.ADMIN, UserRole.SUPPORT):
+        if self.role == UserRole.ADMIN:
             return True
+        if self.role == UserRole.SUPPORT:
+            return event.ticket_id is None or self.user_id in (
+                event.assignee_id, event.previous_assignee_id,
+            )
         return (
             self.role == UserRole.EMPLOYEE and not event.is_internal
             and event.recipient_user_id == self.user_id

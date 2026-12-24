@@ -276,6 +276,10 @@ export default function TicketQueueView() {
   const [liveNotice, setLiveNotice] = useState('');
 
   useEffect(() => {
+    if (latestEvent?.type === 'tickets.scope_changed' && user.role === 'SUPPORT') {
+      setTickets([]);
+      setDetail(null);
+    }
     const action = EVENT_LABELS[latestEvent?.type];
     if (!action || !Number.isInteger(latestEvent.ticket_id) || (user.role === 'EMPLOYEE' && latestEvent.is_internal)) {
       setLiveNotice('');
@@ -353,8 +357,8 @@ export default function TicketQueueView() {
     <AppShell connectionState={connectionState} onReconnect={reconnect} liveNotice={liveNotice}>
       <div className="queue-heading">
         <div>
-          <h1>{user.role === 'EMPLOYEE' ? 'My tickets' : 'Ticket queue'}</h1>
-          <p className="muted">{user.role === 'EMPLOYEE' ? 'Track and submit your support requests.' : 'Monitor support requests, assignments and service deadlines.'}</p>
+          <h1>{user.role === 'EMPLOYEE' ? 'My tickets' : user.role === 'SUPPORT' ? 'Assigned tickets' : 'Ticket queue'}</h1>
+          <p className="muted">{user.role === 'EMPLOYEE' ? 'Track and submit your support requests.' : user.role === 'SUPPORT' ? 'Manage tickets assigned to you and their service deadlines.' : 'Monitor support requests, assignments and service deadlines.'}</p>
         </div>
         {canCreate && <button type="button" className="new-ticket-button" onClick={() => { setSelectedId(null); setCreating(true); }}>+ New ticket</button>}
       </div>
@@ -388,7 +392,7 @@ export default function TicketQueueView() {
                   </tbody>
                 </table>
               </div>
-            ) : !loading && <div className="queue-empty"><h3>No tickets found</h3><p className="muted">{canCreate ? 'Adjust the filters or submit a new support request.' : 'Adjust the filters to find employee support requests.'}</p></div>
+            ) : !loading && <div className="queue-empty"><h3>No tickets found</h3><p className="muted">{canCreate ? 'Adjust the filters or submit a new support request.' : user.role === 'SUPPORT' ? 'No assigned tickets match these filters.' : 'Adjust the filters to find employee support requests.'}</p></div>
           )}
           <div className="pagination">
             <button type="button" className="secondary" disabled={offset === 0 || loading} onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}>Previous</button>
