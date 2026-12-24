@@ -187,7 +187,9 @@ function NewTicketForm({ onCreated, onCancel }) {
       });
       onCreated(ticket.id);
     } catch (failure) {
-      setError(ticketError(failure));
+      setError(failure instanceof ApiError && failure.status === 403
+        ? 'Only employees can create support tickets. Your draft has been kept.'
+        : ticketError(failure));
     } finally {
       setBusy(false);
     }
@@ -257,6 +259,7 @@ function TicketDetail({ selectedId, detail, loading, error, onClose, onRefresh, 
 
 export default function TicketQueueView() {
   const { user } = useAuth();
+  const canCreate = user.role === 'EMPLOYEE';
   // Subscribe to every authorized ticket, including new tickets that may enter a filter.
   const { connectionState, latestEvent, reconnect } = useTicketSocket();
   const [filters, setFilters] = useState(EMPTY_FILTERS);
@@ -353,9 +356,9 @@ export default function TicketQueueView() {
           <h1>{user.role === 'EMPLOYEE' ? 'My tickets' : 'Ticket queue'}</h1>
           <p className="muted">{user.role === 'EMPLOYEE' ? 'Track and submit your support requests.' : 'Monitor support requests, assignments and service deadlines.'}</p>
         </div>
-        <button type="button" className="new-ticket-button" onClick={() => { setSelectedId(null); setCreating(true); }}>+ New ticket</button>
+        {canCreate && <button type="button" className="new-ticket-button" onClick={() => { setSelectedId(null); setCreating(true); }}>+ New ticket</button>}
       </div>
-      <div className={`queue-layout ${creating || selectedId !== null ? 'with-panel' : ''}`}>
+      <div className={`queue-layout ${(canCreate && creating) || selectedId !== null ? 'with-panel' : ''}`}>
         <section className="panel queue-panel" aria-label="Tickets" aria-busy={loading}>
           <div className="filter-bar">
             <SelectField label="Status" value={filters.status} options={STATUSES} placeholder="All statuses" onChange={(value) => updateFilter('status', value)} />
@@ -385,7 +388,7 @@ export default function TicketQueueView() {
                   </tbody>
                 </table>
               </div>
-            ) : !loading && <div className="queue-empty"><h3>No tickets found</h3><p className="muted">Adjust the filters or submit a new support request.</p></div>
+            ) : !loading && <div className="queue-empty"><h3>No tickets found</h3><p className="muted">{canCreate ? 'Adjust the filters or submit a new support request.' : 'Adjust the filters to find employee support requests.'}</p></div>
           )}
           <div className="pagination">
             <button type="button" className="secondary" disabled={offset === 0 || loading} onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}>Previous</button>
@@ -393,7 +396,7 @@ export default function TicketQueueView() {
             <button type="button" className="secondary" disabled={tickets.length < PAGE_SIZE || loading} onClick={() => setOffset((value) => value + PAGE_SIZE)}>Next</button>
           </div>
         </section>
-        {creating && <NewTicketForm onCancel={() => setCreating(false)} onCreated={(id) => { openTicket(id); reload(); }} />}
+        {canCreate && creating && <NewTicketForm onCancel={() => setCreating(false)} onCreated={(id) => { openTicket(id); reload(); }} />}
         {selectedId !== null && <TicketDetail selectedId={selectedId} detail={detail} loading={detailLoading} error={detailError}
           role={user.role} onClose={() => setSelectedId(null)} onRefresh={reload} />}
       </div>

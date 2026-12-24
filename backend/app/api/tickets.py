@@ -19,6 +19,7 @@ from app.utils.auth_deps import get_current_user, log_activity, require_roles
 router = APIRouter(prefix="/tickets", tags=["Tickets"])
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+EmployeeUser = Annotated[User, Depends(require_roles(UserRole.EMPLOYEE))]
 StaffUser = Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.SUPPORT))]
 TicketId = Annotated[int, Path(ge=1, le=2_147_483_647)]
 DbSession = Annotated[Session, Depends(get_db)]
@@ -33,7 +34,7 @@ def _mutation_response(ticket: Ticket) -> TicketResponse:
 @router.post("", status_code=http_status.HTTP_201_CREATED)
 @log_activity
 def create_ticket(
-    request: TicketCreateRequest, current_user: CurrentUser, db: DbSession,
+    request: TicketCreateRequest, current_user: EmployeeUser, db: DbSession,
 ) -> TicketResponse:
     """Create a ticket for the authenticated requester."""
     ticket = ticket_service.create_ticket(

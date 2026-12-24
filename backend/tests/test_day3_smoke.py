@@ -1,6 +1,7 @@
 """Exercise Day 3 against a migrated PostgreSQL database with the three seeded roles."""
 
 from datetime import datetime, timedelta
+from secrets import token_urlsafe
 from unittest.mock import patch
 
 import httpx
@@ -40,7 +41,8 @@ def isolated_api():
                 def request(role, method, path, expected=200, **kwargs):
                     headers = {}
                     if role:
-                        token = create_access_token(str(ids[role]), role)
+                        token_role = "EMPLOYEE" if role == "OTHER_EMPLOYEE" else role
+                        token = create_access_token(str(ids[role]), token_role)
                         headers["Authorization"] = f"Bearer {token}"
                     response = client.request(method, path, headers=headers, **kwargs)
                     assert response.status_code == expected, (method, path, response.status_code)
@@ -59,11 +61,20 @@ def _create(request, role="EMPLOYEE"):
     })
 
 
+def _create_other_employee_ticket(request, ids):
+    user = request(None, "POST", "/auth/register", 201, json={
+        "email": "other-day3@example.test", "full_name": "Other employee",
+        "password": token_urlsafe(24),
+    })
+    ids["OTHER_EMPLOYEE"] = user["id"]
+    return _create(request, "OTHER_EMPLOYEE")
+
+
 def test_creation_and_ownership(api):
     """Verify classification, the UTC deadline, ownership and staff-only operations."""
     request, ids = api
     own = _create(request)
-    other = _create(request, "SUPPORT")
+    other = _create_other_employee_ticket(request, ids)
     assert own["requester_id"] == ids["EMPLOYEE"]
     assert (own["category"], own["priority"], own["status"]) == ("NETWORK", "CRITICAL", "OPEN")
     sla = own["sla"]
@@ -103,7 +114,7 @@ def test_resolution_and_closure(api):
 
 def test_comment_visibility(api):
     """Keep internal messages private and reject cross-requester comment access."""
-    request, _ = api
+    request, ids = api
     path = f"/tickets/{_create(request)['id']}/comments"
     public = request("EMPLOYEE", "POST", path, 201, json={"body": "Follow-up"})
     note = {"body": "Staff only", "is_internal": True}
@@ -111,7 +122,7 @@ def test_comment_visibility(api):
     internal = request("SUPPORT", "POST", path, 201, json=note)
     assert request("EMPLOYEE", "GET", path) == [public]
     assert request("ADMIN", "GET", path) == [public, internal]
-    other = f"/tickets/{_create(request, 'ADMIN')['id']}/comments"
+    other = f"/tickets/{_create_other_employee_ticket(request, ids)['id']}/comments"
     request("EMPLOYEE", "GET", other, 403)
     request("EMPLOYEE", "POST", other, 403, json={"body": "Follow-up"})
 

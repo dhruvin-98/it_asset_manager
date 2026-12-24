@@ -96,8 +96,24 @@ def asset_payload(index="lifecycle", **fields):
     }
 
 
+def test_employee_only_ticket_creation(api):
+    request, ids, _, _, connection = api
+    payload = {"title": "VPN outage", "description": "Network down"}
+    before = connection.scalar(select(func.count()).select_from(Ticket))
+    with patch.object(manager, "emit", wraps=manager.emit) as publisher:
+        request(None, "POST", "/tickets", 401, json=payload)
+        for role in ("ADMIN", "SUPPORT"):
+            request(role, "POST", "/tickets", 403, json=payload)
+        assert connection.scalar(select(func.count()).select_from(Ticket)) == before
+        publisher.assert_not_called()
+        ticket = make_ticket(request)
+        assert ticket["requester_id"] == ids["EMPLOYEE"]
+        assert connection.scalar(select(func.count()).select_from(Ticket)) == before + 1
+        publisher.assert_called_once()
+
+
 def test_auth_and_ticket_privacy(api):
-    request, ids, client, _, _ = api
+    request, ids, client, tokens, _ = api
     request(None, "GET", "/auth/me", 401)
     for role, user_id in ids.items():
         assert request(role, "GET", "/auth/me")["id"] == user_id
@@ -110,7 +126,10 @@ def test_auth_and_ticket_privacy(api):
     assert client.get("/auth/me", headers={"Authorization": "Bearer invalid"}).status_code == 401
 
     own = make_ticket(request)
-    other = make_ticket(request, "SUPPORT")
+    login = request(None, "POST", "/auth/login", json=credentials)
+    tokens["OTHER_EMPLOYEE"] = {"Authorization": "Bearer " + login["access_token"]}
+    other = make_ticket(request, "OTHER_EMPLOYEE")
+    assert other["requester_id"] == registered["id"]
     path = f"/tickets/{own['id']}"
     visible = request("EMPLOYEE", "GET", "/tickets")
     assert own["id"] in {ticket["id"] for ticket in visible}
@@ -262,7 +281,8 @@ def test_websocket_commit_order_and_rollback(api):
         with patch.object(manager, "emit", wraps=manager.emit) as publisher, \
                 patch.object(Session, "commit", side_effect=SQLAlchemyError("Injected failure")) as failed:
             for method, target, body in failures:
-                request("SUPPORT", method, target, 503, json=body)
+                role = "EMPLOYEE" if target == "/tickets" else "SUPPORT"
+                request(role, method, target, 503, json=body)
             assert failed.call_count == len(failures)
             publisher.assert_not_called()
         assert connection.execute(select(Ticket.__table__).order_by(Ticket.id)).all() == before
@@ -330,6 +350,9 @@ def test_admin_user_management(api):
     assert page["items"][0]["is_active"] is True
     assert request("ADMIN", "PATCH", role_path, json={"role": "SUPPORT"})["role"] == "SUPPORT"
     assert request("EMPLOYEE", "GET", "/auth/me")["role"] == "SUPPORT"
+    request("EMPLOYEE", "POST", "/tickets", 403, json={
+        "title": "Role changed", "description": "Creation must use current database role",
+    })
     assert request("ADMIN", "PATCH", status_path, json={"is_active": False})["is_active"] is False
     request("EMPLOYEE", "GET", "/auth/me", 401)
     request("ADMIN", "PATCH", role_path, 409, json={"role": "EMPLOYEE"})
